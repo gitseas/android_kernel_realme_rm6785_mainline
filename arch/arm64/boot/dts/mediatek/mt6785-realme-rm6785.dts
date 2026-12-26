@@ -105,15 +105,13 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* Confirmed from live RMX2161L1 /proc/cmdline. */
-		ramoops@4d010000 {
-			compatible = "ramoops";
-			reg = <0x0 0x4d010000 0x0 0xe0000>;
-			record-size = <0x40000>;
-			console-size = <0x40000>;
-			pmsg-size = <0x10000>;
-			ecc-size = <0>;
-		};
+		/*
+		 * Intentionally empty for Phase 1: MT6785 LK halts in
+		 * `reserved_memory_conflict_check fatal error keep while (1)`
+		 * if a static node overlaps its own mblock reservations
+		 * (e.g. mblock-12-pstore at 0x4d010000 or mblock-14-framebuffer
+		 * at 0x79d20000). ramoops receives its region via cmdline.
+		 */
 	};
 
 	/*
