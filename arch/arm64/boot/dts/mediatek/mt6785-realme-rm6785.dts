@@ -85,18 +85,18 @@
 		bootargs = "";
 
 		/*
-		 * Disabled until live videolfb base/vramSize are read from
-		 * /sys/firmware/devicetree/base/chosen/atag,videolfb-* on
-		 * RMX2161L1 (DTBO carries only a placeholder address).
+		 * Live RMX2161L1 LK framebuffer (from /proc/pl_lk):
+		 * videolfb - fb_base = 0x79d20000, vram = 36569088 (0x22e0000),
+		 * lcmname = nt36672c_tianma, fps = 6006.
 		 */
 		framebuffer0 {
 			compatible = "simple-framebuffer";
-			reg = <0 0x7e605000 0 0x1be0000>;
+			reg = <0 0x79d20000 0 0x22e0000>;
 			width = <1080>;
 			height = <2400>;
 			stride = <4352>;
 			format = "a8r8g8b8";
-			status = "disabled";
+			status = "okay";
 		};
 	};
 
