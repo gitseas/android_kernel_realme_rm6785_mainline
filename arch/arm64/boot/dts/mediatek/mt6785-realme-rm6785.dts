@@ -159,7 +159,22 @@
 /*
  * Phase 2B: full native DRM display pipeline (3-lane C-PHY).
  * Keep unused ovl_2l1 and rdma1 disabled.
+ * Match rosemary-display.dtsi: wire SMI larbs and override mt6785.dtsi's
+ * 5120-byte rdma0 FIFO property with MT6785's video-mode 1536-byte depth.
  */
+&ovl0 {
+	mediatek,larb = <&larb0>;
+};
+
+&ovl_2l0 {
+	mediatek,larb = <&larb1>;
+};
+
+&rdma0 {
+	mediatek,larb = <&larb0>;
+	mediatek,rdma-fifo-size = <1536>;
+};
+
 &ovl_2l1 { status = "disabled"; };
 &rdma1 { status = "disabled"; };
 
