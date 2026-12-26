@@ -211,6 +211,8 @@
 &rm6785_spi3 {
 	status = "okay";
 	mediatek,pad-select = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm6785_spi3_pins>;
 
 	touchscreen@0 {
 		compatible = "novatek,nt36672c-ts";
@@ -239,6 +241,16 @@
 		pins-reset {
 			pinmux = <PINMUX_GPIO2__FUNC_GPIO2>;
 			output-high;
+		};
+	};
+
+	rm6785_spi3_pins: spi3-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO150__FUNC_SPI3_A_MO>,
+				 <PINMUX_GPIO153__FUNC_SPI3_A_CSB>,
+				 <PINMUX_GPIO165__FUNC_SPI3_A_CLK>,
+				 <PINMUX_GPIO166__FUNC_SPI3_A_MI>;
+			bias-disable;
 		};
 	};
 };

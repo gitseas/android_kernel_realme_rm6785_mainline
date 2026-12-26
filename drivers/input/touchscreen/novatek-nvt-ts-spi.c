@@ -1,347 +1,107 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Novatek NT36672C/A SPI no-flash touchscreen driver.
+ * Novatek NT36672C SPI no-flash touchscreen driver (vendor 4.19 parity port).
  *
- * Adapted from Dinolek / mappazinho's novatek-nvt-ts-spi driver and Hans de
- * Goede's novatek-nvt-ts core, with:
- *   - NT36672C memory map (event_buffer = 0x22d00 from vendor RM6785 4.19),
+ * Adapted from Berkcan-1/android_kernel_xiaomi_begonia_linux-7.3-mainline
+ * (novatek-nvt-ts-spi) and the RM6785 vendor 4.19 NT36672C_noflash driver
+ * (nvt_drivers_nt36672c_noflash.c + touch_interfaces.c):
+ *   - Direct spi_sync() matching vendor CTP_SPI_READ / CTP_SPI_WRITE
+ *     (SPI_TANSFER_LEN = 512, DUMMY_BYTES = 1, GFP_DMA contiguous buffers),
+ *   - Vendor MTK SPI CS timing (cs_setuptime=25 -> 230 ns, hold/idle 73 ns),
+ *   - Exact eng_reset -> chip_ver_trim -> bootloader_reset (spi_rd_fast=0x40)
+ *     -> Write_Partition -> BLD HW CRC -> fw_crc_enable -> boot_ready
+ *     -> fw_info -> read_pid -> point_data_checksum IRQ flow,
  *   - Oppo/Realme "FwUp" 0x50-byte firmware container auto-unwrapping,
- *   - IRQ enabled only after firmware upload/boot (eyesblue 0222 fix),
  *   - Deferred firmware retry when /odm is not yet mounted during early probe.
  */
 
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/property.h>
+#include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 
 #include "novatek-nvt-ts-spi.h"
 
-#define INFO_PARTITIONS_OFFSET	0x30
 #define OPPO_FWUP_HEADER_LEN	0x50
-#define NVT_TS_SPI_TRANSFER_LEN	(63 * SZ_1K)
-#define NVT_TS_SPI_FORCE_PAGE	BIT(24)
-#define NVT_TS_FW_RETRY_MS	1000
-#define NVT_TS_FW_MAX_RETRIES	60
+#define NVT_SPI_TRANSFER_LEN	512
+#define NVT_SPI_DUMMY_BYTES	1
+#define NVT_SPI_WRITE_MASK(a)	((a) | 0x80)
+#define NVT_SPI_READ_MASK(a)	((a) & 0x7f)
 
-struct bootloader_header {
-	__le32 bin_addr;
-	__le32 sram_addr;
-	__le32 size;
-};
+#define NVT_POINT_DATA_LEN	78
+#define NVT_POINT_CHECKSUM_LEN	65
+#define NVT_ID_BYTE_MAX		6
 
-struct partition_header {
-	__le32 sram_addr;
-	__le32 size;
-	__le32 bin_addr;
-	__le32 crc;
-};
+#define NVT_FW_RETRY_MS		1000
+#define NVT_FW_MAX_RETRIES	60
 
-struct firmware_header {
-	struct {
-		struct bootloader_header ilm;
-		struct bootloader_header dlm;
-	} partition;
-	struct {
-		__le32 ilm;
-		__le32 dlm;
-	} crc;
-	u8 reserved[8];
-	struct {
-		u8 count : 4;
-		bool enabled : 1;
-	} overlay;
+#define NVT_ENG_RST_ADDR	0x7fff80
+#define NVT_SWRST_N8_ADDR	0x03f0fe
+#define NVT_SPI_RD_FAST_ADDR	0x03f310
+
+#define NVT_EVENT_BUF_ADDR	0x22d00
+#define NVT_BOOT_RDY_ADDR	0x3f10d
+#define NVT_ILM_LENGTH_ADDR	0x3f118
+#define NVT_DLM_LENGTH_ADDR	0x3f130
+#define NVT_ILM_DES_ADDR	0x3f128
+#define NVT_DLM_DES_ADDR	0x3f12c
+#define NVT_G_ILM_CRC_ADDR	0x3f100
+#define NVT_G_DLM_CRC_ADDR	0x3f104
+#define NVT_R_ILM_CRC_ADDR	0x3f120
+#define NVT_R_DLM_CRC_ADDR	0x3f124
+#define NVT_BLD_CRC_EN_ADDR	0x3f30e
+#define NVT_BLD_CRC_FLAG_ADDR	0x3f133
+
+#define NVT_EVENT_HOST_CMD	0x50
+#define NVT_EVENT_RESET_STATE	0x60
+#define NVT_EVENT_FWINFO	0x78
+#define NVT_EVENT_PROJECTID	0x9a
+
+#define NVT_RESET_STATE_INIT	0xa0
+#define NVT_RESET_STATE_MAX	0xaf
+
+struct nvt_bin_map {
+	u32 bin_addr;
+	u32 sram_addr;
+	u32 size;
+	u32 crc;
 };
 
 struct nvt_ts_spi_data {
 	struct device *dev;
-	struct regmap *regmap;
+	struct spi_device *spi;
 	struct input_dev *input;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data regulators[2];
 	struct touchscreen_properties prop;
-	const struct nvt_ts_spi_chip_data *chip;
-	const struct nvt_ts_spi_memory_map *mem_map;
 	struct delayed_work init_work;
 	const char *fw_name;
+	u8 *fwbuf;
 	int irq;
 	int max_touches;
 	int retries;
+	u8 fw_ver;
+	u8 fw_sub_ver;
+	u16 nvt_pid;
 	bool registered;
-	u8 buf[NVT_TS_TOUCH_SIZE * NVT_TS_MAX_TOUCHES];
 };
 
-static const int nvt_ts_spi_irq_type[4] = {
-	IRQF_TRIGGER_RISING,
-	IRQF_TRIGGER_FALLING,
-	IRQF_TRIGGER_LOW,
-	IRQF_TRIGGER_HIGH,
-};
-
-static int nvt_ts_spi_bootloader_reset(struct regmap *regmap,
-				       const struct nvt_ts_spi_memory_map *mm)
+/* Match vendor 4.19 spi_read_write() + CTP_SPI_READ(). */
+static int nvt_spi_read(struct spi_device *spi, u8 *buf, size_t len)
 {
-	int ret;
-
-	ret = regmap_write(regmap, mm->software_reset_n8, 0x69);
-	if (ret)
-		return ret;
-
-	msleep(20);
-
-	return regmap_write(regmap, mm->spi_rd_fast, 0x00);
-}
-
-static int nvt_ts_spi_upload_partition(struct device *dev,
-				       struct regmap *regmap,
-				       const u8 *fw_data, size_t fw_size,
-				       u32 sram_addr, u32 raw_size,
-				       u32 bin_addr)
-{
-	size_t size = (size_t)raw_size + 1;
-	size_t off = 0;
-
-	if ((size_t)bin_addr + size > fw_size) {
-		dev_err(dev, "partition exceeds firmware size (%zu > %zu)\n",
-			(size_t)bin_addr + size, fw_size);
-		return -EINVAL;
-	}
-
-	if (size == 1)
-		return 0;
-
-	while (off < size) {
-		size_t chunk = min(NVT_TS_SPI_TRANSFER_LEN, size - off);
-		int ret;
-
-		ret = regmap_raw_write(regmap,
-				       (sram_addr + off) | NVT_TS_SPI_FORCE_PAGE,
-				       fw_data + bin_addr + off, chunk);
-		if (ret) {
-			dev_err(dev, "write partition @0x%08x failed: %d\n",
-				sram_addr + (u32)off, ret);
-			return ret;
-		}
-		off += chunk;
-	}
-
-	return 0;
-}
-
-static int nvt_ts_spi_upload_part_hdr(struct device *dev, struct regmap *regmap,
-				      const u8 *fw_data, size_t fw_size,
-				      const struct partition_header *ph)
-{
-	return nvt_ts_spi_upload_partition(dev, regmap, fw_data, fw_size,
-					   le32_to_cpu(ph->sram_addr),
-					   le32_to_cpu(ph->size),
-					   le32_to_cpu(ph->bin_addr));
-}
-
-static int nvt_ts_spi_write_crc(struct regmap *regmap, u32 dest_addr, u32 dest,
-				u32 length_addr, u32 length, u32 crc_addr,
-				u32 crc)
-{
-	__le32 v_dest = cpu_to_le32(dest);
-	__le32 v_len = cpu_to_le32(length);
-	__le32 v_crc = cpu_to_le32(crc);
-	int ret;
-
-	ret = regmap_raw_write(regmap, dest_addr, &v_dest, 3);
-	if (ret)
-		return ret;
-	ret = regmap_raw_write(regmap, length_addr, &v_len, 3);
-	if (ret)
-		return ret;
-	return regmap_raw_write(regmap, crc_addr, &v_crc, 4);
-}
-
-static int nvt_ts_spi_enable_crc(struct regmap *regmap,
-				 const struct nvt_ts_spi_memory_map *mm)
-{
-	int ret;
-
-	ret = regmap_set_bits(regmap, mm->bootloader_crc_enable, BIT(7));
-	if (ret)
-		return ret;
-	ret = regmap_write(regmap, mm->event_buffer | NVT_TS_RESET_STATUS_START,
-			   0x00);
-	if (ret)
-		return ret;
-	return regmap_write(regmap, mm->event_buffer | NVT_TS_HOST_COMMAND_START,
-			    0xae);
-}
-
-static int nvt_ts_spi_upload_firmware(struct nvt_ts_spi_data *data,
-				      const struct firmware *fw)
-{
-	const struct nvt_ts_spi_memory_map *mm = data->mem_map;
-	const struct firmware_header *hdr;
-	const struct partition_header *ph;
-	struct device *dev = data->dev;
-	const u8 *fw_data = fw->data;
-	size_t fw_size = fw->size;
-	u32 ilm_bin, ilm_sram, ilm_size, dlm_bin, dlm_sram, dlm_size;
-	size_t info_count, i;
-	unsigned int status = 0;
-	int ret;
-
-	/* Unwrap Oppo/Realme "FwUp" container (0x50 header + payload_len @ +12). */
-	if (fw_size >= OPPO_FWUP_HEADER_LEN && !memcmp(fw_data, "FwUp", 4)) {
-		u32 payload_len = get_unaligned_le32(fw_data + 12);
-
-		if (payload_len < sizeof(*hdr) ||
-		    OPPO_FWUP_HEADER_LEN + (size_t)payload_len > fw_size) {
-			dev_err(dev, "invalid FwUp container size %u (fw=%zu)\n",
-				payload_len, fw_size);
-			return -EINVAL;
-		}
-		fw_data += OPPO_FWUP_HEADER_LEN;
-		fw_size = payload_len;
-	}
-
-	if (fw_size < sizeof(*hdr)) {
-		dev_err(dev, "firmware too small (%zu bytes)\n", fw_size);
-		return -EINVAL;
-	}
-
-	hdr = (const struct firmware_header *)fw_data;
-	ilm_bin = le32_to_cpu(hdr->partition.ilm.bin_addr);
-	ilm_sram = le32_to_cpu(hdr->partition.ilm.sram_addr);
-	ilm_size = le32_to_cpu(hdr->partition.ilm.size);
-	dlm_bin = le32_to_cpu(hdr->partition.dlm.bin_addr);
-	dlm_sram = le32_to_cpu(hdr->partition.dlm.sram_addr);
-	dlm_size = le32_to_cpu(hdr->partition.dlm.size);
-
-	if (ilm_bin < INFO_PARTITIONS_OFFSET || ilm_bin > fw_size) {
-		dev_err(dev, "invalid ILM offset 0x%x\n", ilm_bin);
-		return -EINVAL;
-	}
-
-	ret = nvt_ts_spi_bootloader_reset(data->regmap, mm);
-	if (ret)
-		return ret;
-
-	{
-		u8 id[6] = {};
-
-		if (!regmap_raw_read(data->regmap, 0x1f64e, id, sizeof(id)))
-			dev_info(dev, "chip id: %*ph\n", (int)sizeof(id), id);
-	}
-
-	ret = nvt_ts_spi_upload_partition(dev, data->regmap, fw_data, fw_size,
-					  ilm_sram, ilm_size, ilm_bin);
-	if (ret)
-		return ret;
-	ret = nvt_ts_spi_upload_partition(dev, data->regmap, fw_data, fw_size,
-					  dlm_sram, dlm_size, dlm_bin);
-	if (ret)
-		return ret;
-
-	info_count = DIV_ROUND_UP(ilm_bin - INFO_PARTITIONS_OFFSET, sizeof(*ph));
-	if (INFO_PARTITIONS_OFFSET + info_count * sizeof(*ph) > fw_size)
-		return -EINVAL;
-	ph = (const struct partition_header *)(fw_data + INFO_PARTITIONS_OFFSET);
-	for (i = 0; i < info_count; i++) {
-		ret = nvt_ts_spi_upload_part_hdr(dev, data->regmap, fw_data,
-						 fw_size, &ph[i]);
-		if (ret)
-			return ret;
-	}
-
-	if (hdr->overlay.enabled) {
-		if ((size_t)dlm_bin + hdr->overlay.count * sizeof(*ph) > fw_size)
-			return -EINVAL;
-		ph = (const struct partition_header *)(fw_data + dlm_bin);
-		for (i = 0; i < hdr->overlay.count; i++) {
-			ret = nvt_ts_spi_upload_part_hdr(dev, data->regmap,
-							 fw_data, fw_size, &ph[i]);
-			if (ret)
-				return ret;
-		}
-	}
-
-	ret = nvt_ts_spi_write_crc(data->regmap, mm->destination.ilm, ilm_sram,
-				   mm->length.ilm, ilm_size,
-				   mm->golden_checksum.ilm,
-				   le32_to_cpu(hdr->crc.ilm));
-	if (ret)
-		return ret;
-	ret = nvt_ts_spi_write_crc(data->regmap, mm->destination.dlm, dlm_sram,
-				   mm->length.dlm, dlm_size,
-				   mm->golden_checksum.dlm,
-				   le32_to_cpu(hdr->crc.dlm));
-	if (ret)
-		return ret;
-
-	ret = nvt_ts_spi_enable_crc(data->regmap, mm);
-	if (ret)
-		return ret;
-
-	ret = regmap_write(data->regmap, mm->boot_ready, 0x01);
-	if (ret)
-		return ret;
-
-	msleep(5);
-
-	ret = regmap_read_poll_timeout(data->regmap,
-				       mm->event_buffer | NVT_TS_RESET_STATUS_START,
-				       status, status >= 0xa0 && status <= 0xaf,
-				       10000, 1000000);
-	if (ret)
-		dev_err(dev, "firmware boot timeout, status=0x%02x\n", status);
-
-	return ret;
-}
-
-static int nvt_ts_spi_raw_tx(struct spi_device *spi, const u8 *src, size_t len)
-{
-	u8 *tx_buf;
-	struct spi_transfer xfer;
-	struct spi_message msg;
-	int ret;
-
-	tx_buf = kmalloc(len, GFP_KERNEL | GFP_DMA);
-	if (!tx_buf)
-		return -ENOMEM;
-
-	memcpy(tx_buf, src, len);
-	memset(&xfer, 0, sizeof(xfer));
-	xfer.tx_buf = tx_buf;
-	xfer.len = len;
-
-	spi_message_init(&msg);
-	spi_message_add_tail(&xfer, &msg);
-	ret = spi_sync(spi, &msg);
-	kfree(tx_buf);
-	return ret;
-}
-
-static int nvt_ts_spi_set_page(struct spi_device *spi, u32 addr)
-{
-	u8 buf[3] = { 0xff, (addr >> 15) & 0xff, (addr >> 7) & 0xff };
-
-	return nvt_ts_spi_raw_tx(spi, buf, sizeof(buf));
-}
-
-static int nvt_ts_spi_read(void *context, const void *reg_buf, size_t reg_size,
-			   void *val_buf, size_t val_size)
-{
-	struct spi_device *spi = to_spi_device(context);
-	u32 reg = *(const u32 *)reg_buf;
-	size_t total = val_size + 2; /* cmd + 1 dummy byte + val_size */
+	size_t total = len + NVT_SPI_DUMMY_BYTES;
+	struct spi_transfer t = { .len = total };
+	struct spi_message m;
 	u8 *tx_buf, *rx_buf;
-	struct spi_transfer xfer;
-	struct spi_message msg;
-	int ret;
+	int ret, retries;
 
-	ret = nvt_ts_spi_set_page(spi, reg);
-	if (ret)
-		return ret;
+	buf[0] = NVT_SPI_READ_MASK(buf[0]);
 
 	tx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
 	rx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
@@ -351,73 +111,443 @@ static int nvt_ts_spi_read(void *context, const void *reg_buf, size_t reg_size,
 		return -ENOMEM;
 	}
 
-	memset(tx_buf, 0xff, total);
-	tx_buf[0] = reg & GENMASK(6, 0);
+	memset(tx_buf, 0x00, total);
+	memcpy(tx_buf, buf, len);
 	memset(rx_buf, 0xff, total);
+	t.tx_buf = tx_buf;
+	t.rx_buf = rx_buf;
 
-	memset(&xfer, 0, sizeof(xfer));
-	xfer.tx_buf = tx_buf;
-	xfer.rx_buf = rx_buf;
-	xfer.len = total;
+	for (retries = 0; retries < 5; retries++) {
+		spi_message_init(&m);
+		spi_message_add_tail(&t, &m);
+		ret = spi_sync(spi, &m);
+		if (ret == 0)
+			break;
+	}
 
-	spi_message_init(&msg);
-	spi_message_add_tail(&xfer, &msg);
-	ret = spi_sync(spi, &msg);
-	if (!ret)
-		memcpy(val_buf, rx_buf + 2, val_size);
+	if (ret == 0 && len > 1)
+		memcpy(buf + 1, rx_buf + 2, len - 1);
 
 	kfree(tx_buf);
 	kfree(rx_buf);
 	return ret;
 }
 
-static int nvt_ts_spi_write(void *context, const void *data, size_t count)
+/* Match vendor 4.19 spi_read_write() + CTP_SPI_WRITE(). */
+static int nvt_spi_write(struct spi_device *spi, u8 *buf, size_t len)
 {
-	struct spi_device *spi = to_spi_device(context);
-	u32 reg = *(const u32 *)data;
-	size_t val_len = count - sizeof(u32);
-	size_t total = val_len + 1;
+	struct spi_transfer t = { .len = len };
+	struct spi_message m;
 	u8 *tx_buf;
-	int ret;
+	int ret, retries;
 
-	ret = nvt_ts_spi_set_page(spi, reg);
-	if (ret)
-		return ret;
+	buf[0] = NVT_SPI_WRITE_MASK(buf[0]);
 
-	tx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
+	tx_buf = kmalloc(len, GFP_KERNEL | GFP_DMA);
 	if (!tx_buf)
 		return -ENOMEM;
+	memcpy(tx_buf, buf, len);
+	t.tx_buf = tx_buf;
 
-	tx_buf[0] = (reg & GENMASK(6, 0)) | BIT(7);
-	memcpy(tx_buf + 1, data + sizeof(u32), val_len);
+	for (retries = 0; retries < 5; retries++) {
+		spi_message_init(&m);
+		spi_message_add_tail(&t, &m);
+		ret = spi_sync(spi, &m);
+		if (ret == 0)
+			break;
+	}
 
-	ret = nvt_ts_spi_raw_tx(spi, tx_buf, total);
 	kfree(tx_buf);
 	return ret;
 }
 
-static const struct regmap_config nvt_ts_spi_regmap_conf = {
-	.reg_bits = 32,
-	.val_bits = 8,
-	.read = nvt_ts_spi_read,
-	.write = nvt_ts_spi_write,
-};
+static int nvt_set_page(struct spi_device *spi, u32 addr)
+{
+	u8 buf[3] = { 0xff, (addr >> 15) & 0xff, (addr >> 7) & 0xff };
+
+	return nvt_spi_write(spi, buf, sizeof(buf));
+}
+
+static int nvt_write_addr(struct spi_device *spi, u32 addr, u8 data)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = nvt_set_page(spi, addr);
+	if (ret)
+		return ret;
+
+	buf[0] = addr & 0x7f;
+	buf[1] = data;
+	return nvt_spi_write(spi, buf, sizeof(buf));
+}
+
+static void nvt_eng_reset(struct spi_device *spi)
+{
+	nvt_write_addr(spi, NVT_ENG_RST_ADDR, 0x5a);
+	mdelay(1);
+}
+
+static void nvt_bootloader_reset(struct spi_device *spi)
+{
+	nvt_write_addr(spi, NVT_SWRST_N8_ADDR, 0x69);
+	mdelay(5);
+	nvt_write_addr(spi, NVT_SPI_RD_FAST_ADDR, 0x40);
+}
+
+static int nvt_check_chip_ver_trim(struct nvt_ts_spi_data *data)
+{
+	static const u8 nt36672c_id[NVT_ID_BYTE_MAX] = { 0x0c, 0xff, 0xff, 0x72, 0x66, 0x03 };
+	static const u8 nt36672c_mask[NVT_ID_BYTE_MAX] = { 1, 0, 0, 1, 1, 1 };
+	u8 buf[8];
+	int retry, i;
+
+	for (retry = 0; retry < 5; retry++) {
+		nvt_bootloader_reset(data->spi);
+		nvt_set_page(data->spi, 0x1f600);
+
+		memset(buf, 0, sizeof(buf));
+		buf[0] = 0x4e;
+		if (nvt_spi_read(data->spi, buf, 7))
+			continue;
+
+		for (i = 0; i < NVT_ID_BYTE_MAX; i++) {
+			if (nt36672c_mask[i] && buf[i + 1] != nt36672c_id[i])
+				break;
+		}
+		if (i == NVT_ID_BYTE_MAX) {
+			dev_info(data->dev, "chip id: %*ph\n", 6, buf + 1);
+			return 0;
+		}
+		msleep(10);
+	}
+
+	dev_err(data->dev, "chip id mismatch: %*ph\n", 6, buf + 1);
+	return -ENODEV;
+}
+
+static int nvt_write_partition(struct nvt_ts_spi_data *data,
+			       const u8 *fw_data, size_t fw_size)
+{
+	struct nvt_bin_map *maps;
+	u32 tmp_end, pos, info_sec, ovly_info, ovly_sec, partition, i;
+	int ret = 0;
+
+	if (fw_size < 0x30)
+		return -EINVAL;
+
+	tmp_end = get_unaligned_le32(fw_data);
+	if (tmp_end < 0x30 || tmp_end > fw_size)
+		return -EINVAL;
+
+	info_sec = 0;
+	for (pos = 0x30; pos < tmp_end; pos += 0x10)
+		info_sec++;
+
+	ovly_info = (fw_data[0x28] & 0x10) >> 4;
+	ovly_sec = ovly_info ? (fw_data[0x28] & 0x0f) : 0;
+	partition = 2 + ovly_sec + info_sec;
+
+	maps = kcalloc(partition, sizeof(*maps), GFP_KERNEL);
+	if (!maps)
+		return -ENOMEM;
+
+	for (i = 0; i < 2; i++) {
+		maps[i].bin_addr = get_unaligned_le32(fw_data + i * 12);
+		maps[i].sram_addr = get_unaligned_le32(fw_data + 4 + i * 12);
+		maps[i].size = get_unaligned_le32(fw_data + 8 + i * 12);
+		maps[i].crc = get_unaligned_le32(fw_data + 0x18 + i * 4);
+	}
+	for (i = 0; i < info_sec; i++) {
+		pos = 0x30 + 0x10 * i;
+		maps[2 + i].sram_addr = get_unaligned_le32(fw_data + pos);
+		maps[2 + i].size = get_unaligned_le32(fw_data + pos + 4);
+		maps[2 + i].bin_addr = get_unaligned_le32(fw_data + pos + 8);
+		maps[2 + i].crc = get_unaligned_le32(fw_data + pos + 12);
+	}
+	for (i = 0; i < ovly_sec; i++) {
+		pos = maps[1].bin_addr + 0x10 * i;
+		if (pos + 16 > fw_size) {
+			ret = -EINVAL;
+			goto out;
+		}
+		maps[2 + info_sec + i].sram_addr = get_unaligned_le32(fw_data + pos);
+		maps[2 + info_sec + i].size = get_unaligned_le32(fw_data + pos + 4);
+		maps[2 + info_sec + i].bin_addr = get_unaligned_le32(fw_data + pos + 8);
+		maps[2 + info_sec + i].crc = get_unaligned_le32(fw_data + pos + 12);
+	}
+
+	/* Upload every partition in 512-byte chunks (vendor 4.19 Write_Partition). */
+	memset(data->fwbuf, 0, NVT_SPI_TRANSFER_LEN + 1);
+	for (i = 0; i < partition; i++) {
+		u32 sram = maps[i].sram_addr;
+		u32 bin = maps[i].bin_addr;
+		u32 size = maps[i].size;
+
+		if (size == 0)
+			continue;
+
+		size = size + 1;
+		if ((size_t)bin + size > fw_size) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		while (size > 0) {
+			u16 len = min_t(u32, NVT_SPI_TRANSFER_LEN, size);
+
+			ret = nvt_set_page(data->spi, sram);
+			if (ret)
+				goto out;
+
+			data->fwbuf[0] = sram & 0x7f;
+			memcpy(data->fwbuf + 1, fw_data + bin, len);
+			ret = nvt_spi_write(data->spi, data->fwbuf, len + 1);
+			if (ret)
+				goto out;
+
+			sram += len;
+			bin += len;
+			size -= len;
+		}
+	}
+
+	/* Program ILM and DLM hardware CRC banks (vendor support_hw_crc == 2). */
+	for (i = 0; i < 2; i++) {
+		u32 des_addr = i ? NVT_DLM_DES_ADDR : NVT_ILM_DES_ADDR;
+		u32 len_addr = i ? NVT_DLM_LENGTH_ADDR : NVT_ILM_LENGTH_ADDR;
+		u32 crc_addr = i ? NVT_G_DLM_CRC_ADDR : NVT_G_ILM_CRC_ADDR;
+		u32 sram = maps[i].sram_addr;
+		u32 sz = maps[i].size;
+		u32 crc = maps[i].crc;
+		u8 buf[5];
+
+		nvt_set_page(data->spi, des_addr);
+
+		buf[0] = des_addr & 0x7f;
+		buf[1] = sram & 0xff;
+		buf[2] = (sram >> 8) & 0xff;
+		buf[3] = (sram >> 16) & 0xff;
+		nvt_spi_write(data->spi, buf, 4);
+
+		buf[0] = len_addr & 0x7f;
+		buf[1] = sz & 0xff;
+		buf[2] = (sz >> 8) & 0xff;
+		buf[3] = (sz >> 16) & 0x01;
+		nvt_spi_write(data->spi, buf, 4);
+
+		buf[0] = crc_addr & 0x7f;
+		buf[1] = crc & 0xff;
+		buf[2] = (crc >> 8) & 0xff;
+		buf[3] = (crc >> 16) & 0xff;
+		buf[4] = (crc >> 24) & 0xff;
+		nvt_spi_write(data->spi, buf, 5);
+	}
+
+out:
+	kfree(maps);
+	return ret;
+}
+
+static void nvt_bld_crc_enable(struct spi_device *spi)
+{
+	u8 buf[2];
+
+	nvt_set_page(spi, NVT_BLD_CRC_EN_ADDR);
+	buf[0] = NVT_BLD_CRC_EN_ADDR & 0x7f;
+	buf[1] = 0xff;
+	nvt_spi_read(spi, buf, 2);
+
+	buf[0] = NVT_BLD_CRC_EN_ADDR & 0x7f;
+	buf[1] |= BIT(7);
+	nvt_spi_write(spi, buf, 2);
+}
+
+static void nvt_fw_crc_enable(struct spi_device *spi)
+{
+	u8 buf[2];
+
+	nvt_set_page(spi, NVT_EVENT_BUF_ADDR);
+
+	buf[0] = NVT_EVENT_RESET_STATE & 0x7f;
+	buf[1] = 0x00;
+	nvt_spi_write(spi, buf, 2);
+
+	buf[0] = NVT_EVENT_HOST_CMD & 0x7f;
+	buf[1] = 0xae;
+	nvt_spi_write(spi, buf, 2);
+}
+
+static void nvt_boot_ready(struct spi_device *spi)
+{
+	nvt_write_addr(spi, NVT_BOOT_RDY_ADDR, 0x01);
+	mdelay(5);
+	nvt_set_page(spi, NVT_EVENT_BUF_ADDR);
+}
+
+static int nvt_check_fw_reset_state(struct spi_device *spi, u8 state,
+				    u8 *out_status)
+{
+	u8 buf[8];
+	int retry;
+
+	for (retry = 0; retry <= 10; retry++) {
+		msleep(10);
+		memset(buf, 0, sizeof(buf));
+		buf[0] = NVT_EVENT_RESET_STATE;
+		if (!nvt_spi_read(spi, buf, 6) &&
+		    buf[1] >= state && buf[1] <= NVT_RESET_STATE_MAX) {
+			if (out_status)
+				*out_status = buf[1];
+			return 0;
+		}
+	}
+
+	if (out_status)
+		*out_status = buf[1];
+	return -ETIMEDOUT;
+}
+
+static void nvt_log_bld_hw_crc(struct nvt_ts_spi_data *data)
+{
+	u8 flag[2] = { NVT_BLD_CRC_FLAG_ADDR & 0x7f, 0 };
+	u8 r_ilm[5] = { NVT_R_ILM_CRC_ADDR & 0x7f, 0 };
+	u8 r_dlm[5] = { NVT_R_DLM_CRC_ADDR & 0x7f, 0 };
+	u8 g_ilm[5] = { NVT_G_ILM_CRC_ADDR & 0x7f, 0 };
+	u8 g_dlm[5] = { NVT_G_DLM_CRC_ADDR & 0x7f, 0 };
+
+	nvt_set_page(data->spi, NVT_BLD_CRC_FLAG_ADDR);
+	nvt_spi_read(data->spi, flag, 2);
+	nvt_spi_read(data->spi, g_ilm, 5);
+	nvt_spi_read(data->spi, r_ilm, 5);
+	nvt_spi_read(data->spi, g_dlm, 5);
+	nvt_spi_read(data->spi, r_dlm, 5);
+
+	dev_info(data->dev,
+		 "crc_flag=0x%02x (done=%d ilm=%d dlm=%d) g_ilm=%*ph r_ilm=%*ph g_dlm=%*ph r_dlm=%*ph\n",
+		 flag[1], (flag[1] >> 2) & 1, flag[1] & 1, (flag[1] >> 1) & 1,
+		 4, g_ilm + 1, 4, r_ilm + 1, 4, g_dlm + 1, 4, r_dlm + 1);
+}
+
+static void nvt_read_pid(struct nvt_ts_spi_data *data)
+{
+	u8 buf[4] = { 0 };
+
+	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR | NVT_EVENT_PROJECTID);
+	buf[0] = NVT_EVENT_PROJECTID;
+	nvt_spi_read(data->spi, buf, 3);
+	data->nvt_pid = (buf[2] << 8) | buf[1];
+	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
+}
+
+static int nvt_get_fw_info(struct nvt_ts_spi_data *data)
+{
+	u8 buf[64];
+	int retry;
+
+	for (retry = 0; retry < 4; retry++) {
+		nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR | NVT_EVENT_FWINFO);
+		memset(buf, 0, sizeof(buf));
+		buf[0] = NVT_EVENT_FWINFO;
+		nvt_spi_read(data->spi, buf, 17);
+
+		data->fw_ver = buf[1];
+		data->fw_sub_ver = buf[14];
+		if ((buf[1] + buf[2]) == 0xff) {
+			data->max_touches = buf[10];
+			if (!data->max_touches || data->max_touches > NVT_TS_MAX_TOUCHES)
+				data->max_touches = NVT_TS_MAX_TOUCHES;
+			nvt_read_pid(data);
+			dev_info(data->dev,
+				 "fw_ver=0x%02x fw_type=0x%02x pid=0x%04x raw=%*ph\n",
+				 data->fw_ver, data->fw_sub_ver, data->nvt_pid,
+				 16, buf + 1);
+			return 0;
+		}
+	}
+
+	dev_err(data->dev, "invalid FW info: %*ph\n", 16, buf + 1);
+	return -EIO;
+}
+
+static int nvt_ts_point_data_checksum(const u8 *buf, u8 length)
+{
+	u8 checksum = 0;
+	u8 i;
+
+	for (i = 0; i < length - 1; i++)
+		checksum += buf[i + 1];
+	checksum = ~checksum + 1;
+
+	return (checksum == buf[length]) ? 0 : -EIO;
+}
+
+static int nvt_upload_firmware(struct nvt_ts_spi_data *data,
+			       const struct firmware *fw)
+{
+	const u8 *fw_data = fw->data;
+	size_t fw_size = fw->size;
+	u8 point_data[NVT_POINT_DATA_LEN + 2] = { 0 };
+	u8 status = 0;
+	int ret;
+
+	/* Unwrap Oppo/Realme "FwUp" container (0x50 header + payload_len @ +12). */
+	if (fw_size >= OPPO_FWUP_HEADER_LEN && !memcmp(fw_data, "FwUp", 4)) {
+		u32 payload_len = get_unaligned_le32(fw_data + 12);
+
+		if (payload_len < 0x30 ||
+		    OPPO_FWUP_HEADER_LEN + (size_t)payload_len > fw_size)
+			return -EINVAL;
+		fw_data += OPPO_FWUP_HEADER_LEN;
+		fw_size = payload_len;
+	}
+
+	nvt_bootloader_reset(data->spi);
+
+	ret = nvt_write_partition(data, fw_data, fw_size);
+	if (ret) {
+		dev_err(data->dev, "Write_Partition failed: %d\n", ret);
+		return ret;
+	}
+
+	nvt_bld_crc_enable(data->spi);
+	nvt_fw_crc_enable(data->spi);
+	nvt_boot_ready(data->spi);
+
+	ret = nvt_check_fw_reset_state(data->spi, NVT_RESET_STATE_INIT, &status);
+	dev_info(data->dev, "fw boot status=0x%02x ret=%d\n", status, ret);
+	nvt_log_bld_hw_crc(data);
+	if (ret)
+		return ret;
+
+	/* Match 4.19 nvt_fw_update_sub() post-boot reads. */
+	nvt_spi_read(data->spi, point_data, NVT_POINT_DATA_LEN + 1);
+	ret = nvt_get_fw_info(data);
+	if (ret)
+		return ret;
+	memset(point_data, 0, sizeof(point_data));
+	nvt_spi_read(data->spi, point_data, NVT_POINT_DATA_LEN + 1);
+	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
+
+	return 0;
+}
 
 static irqreturn_t nvt_ts_spi_irq(int irq, void *dev_id)
 {
 	struct nvt_ts_spi_data *data = dev_id;
-	int i, ret, slot, x, y;
+	u8 point_data[NVT_POINT_DATA_LEN + 2] = { 0 };
+	int i, slot, x, y;
 	bool active;
 	u8 *touch;
 
-	ret = regmap_raw_read(data->regmap,
-			      data->mem_map->event_buffer | NVT_TS_TOUCH_START,
-			      data->buf, data->max_touches * NVT_TS_TOUCH_SIZE);
-	if (ret)
+	if (nvt_spi_read(data->spi, point_data, NVT_POINT_DATA_LEN + 1))
+		return IRQ_HANDLED;
+
+	if (nvt_ts_point_data_checksum(point_data, NVT_POINT_CHECKSUM_LEN))
 		return IRQ_HANDLED;
 
 	for (i = 0; i < data->max_touches; i++) {
-		touch = &data->buf[i * NVT_TS_TOUCH_SIZE];
+		touch = &point_data[1 + i * NVT_TS_TOUCH_SIZE];
 		if (touch[0] == NVT_TS_TOUCH_INVALID)
 			continue;
 
@@ -458,17 +588,17 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 	const struct firmware *fw = NULL;
 	struct device *dev = data->dev;
 	struct input_dev *input;
-	int ret, irq_type;
 	u32 width, height;
+	int ret;
 
 	ret = request_firmware(&fw, data->fw_name, dev);
 	if (ret) {
-		if (ret == -ENOENT && ++data->retries < NVT_TS_FW_MAX_RETRIES) {
+		if (ret == -ENOENT && ++data->retries < NVT_FW_MAX_RETRIES) {
 			if (data->retries == 1 || data->retries == 10)
 				dev_info(dev, "waiting for firmware %s (try %d)\n",
 					 data->fw_name, data->retries);
 			schedule_delayed_work(&data->init_work,
-					      msecs_to_jiffies(NVT_TS_FW_RETRY_MS));
+					      msecs_to_jiffies(NVT_FW_RETRY_MS));
 			return;
 		}
 		dev_err(dev, "unable to load firmware %s: %d\n",
@@ -484,67 +614,28 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 		return;
 	}
 
+	/* Match 4.19 nvt_power_control(): eng_reset, then TP reset high. */
+	nvt_eng_reset(data->spi);
 	gpiod_set_value_cansleep(data->reset_gpio, 0);
 	msleep(20);
 
-	ret = nvt_ts_spi_upload_firmware(data, fw);
+	ret = nvt_check_chip_ver_trim(data);
+	if (ret) {
+		release_firmware(fw);
+		return;
+	}
+
+	ret = nvt_upload_firmware(data, fw);
 	release_firmware(fw);
 	if (ret) {
 		dev_err(dev, "firmware upload failed: %d\n", ret);
 		return;
 	}
 
-	msleep(100);
-	ret = regmap_raw_read(data->regmap,
-			      data->mem_map->event_buffer | NVT_TS_PARAMETERS_START,
-			      data->buf, NVT_TS_PARAMS_SIZE);
-	if (ret) {
-		dev_err(dev, "failed to read parameters: %d\n", ret);
-		return;
-	}
-
-	if (data->chip->strict_id) {
-		width = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_WIDTH]);
-		height = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_HEIGHT]);
-		data->max_touches = data->buf[NVT_TS_PARAMS_MAX_TOUCH];
-		irq_type = data->buf[NVT_TS_PARAMS_IRQ_TYPE];
-	} else {
-		/*
-		 * Oppo/Realme NT36672C firmware uses EVENT_MAP_FWINFO:
-		 * buf[0]=fw_ver, buf[1]=~fw_ver (sum == 0xff), and panel
-		 * dimensions come from DT rather than buf[4..7].
-		 */
-		if ((data->buf[0] + data->buf[1]) != 0xff) {
-			dev_err(dev, "invalid FW info: %*ph\n",
-				NVT_TS_PARAMS_SIZE, data->buf);
-			return;
-		}
-		if (device_property_read_u32(dev, "touchscreen-size-x", &width))
-			width = 1080;
-		if (device_property_read_u32(dev, "touchscreen-size-y", &height))
-			height = 2400;
-		data->max_touches = data->buf[NVT_TS_PARAMS_MAX_TOUCH];
-		if (!data->max_touches || data->max_touches > NVT_TS_MAX_TOUCHES)
-			data->max_touches = NVT_TS_MAX_TOUCHES;
-		irq_type = data->buf[NVT_TS_PARAMS_IRQ_TYPE];
-		if (irq_type >= ARRAY_SIZE(nvt_ts_spi_irq_type))
-			irq_type = 1; /* IRQF_TRIGGER_FALLING */
-	}
-
-	dev_info(dev, "fw_ver=0x%02x %dx%d touches=%d irq_type=%d\n",
-		 data->buf[0], width, height, data->max_touches, irq_type);
-
-	if (!width || !height || width > NVT_TS_MAX_SIZE ||
-	    height > NVT_TS_MAX_SIZE || !data->max_touches ||
-	    data->max_touches > NVT_TS_MAX_TOUCHES ||
-	    irq_type >= ARRAY_SIZE(nvt_ts_spi_irq_type) ||
-	    (data->chip->strict_id &&
-	     (data->buf[NVT_TS_PARAMS_WAKE_TYPE] != data->chip->wake_type ||
-	      data->buf[NVT_TS_PARAMS_CHIP_ID] != data->chip->chip_id))) {
-		dev_err(dev, "unsupported parameters: %*ph\n",
-			NVT_TS_PARAMS_SIZE, data->buf);
-		return;
-	}
+	if (device_property_read_u32(dev, "touchscreen-size-x", &width))
+		width = 1080;
+	if (device_property_read_u32(dev, "touchscreen-size-y", &height))
+		height = 2400;
 
 	input = devm_input_allocate_device(dev);
 	if (!input)
@@ -566,7 +657,7 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 
 	ret = devm_request_threaded_irq(dev, data->irq, NULL, nvt_ts_spi_irq,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN |
-					nvt_ts_spi_irq_type[irq_type],
+					IRQF_TRIGGER_FALLING,
 					dev_name(dev), data);
 	if (ret) {
 		dev_err(dev, "failed to request irq: %d\n", ret);
@@ -579,11 +670,13 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 		return;
 	}
 
-	/* Enable IRQ only after firmware upload and boot complete. */
+	/* Park xdata page at event_buffer before enabling IRQs (4.19 parity). */
+	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
+
 	enable_irq(data->irq);
 	data->registered = true;
-	dev_info(dev, "NT36672C SPI touch ready (%dx%d, %d slots)\n",
-		 width, height, data->max_touches);
+	dev_info(dev, "NT36672C SPI touch ready (%dx%d, %d slots, fw=0x%02x pid=0x%04x)\n",
+		 width, height, data->max_touches, data->fw_ver, data->nvt_pid);
 }
 
 static int nvt_ts_spi_probe(struct spi_device *spi)
@@ -599,20 +692,34 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	if (!data)
 		return -ENOMEM;
 
-	data->chip = device_get_match_data(dev);
-	if (!data->chip || !data->chip->memory_map)
-		return -EINVAL;
+	data->fwbuf = devm_kzalloc(dev, NVT_SPI_TRANSFER_LEN + 1 + NVT_SPI_DUMMY_BYTES,
+				   GFP_KERNEL | GFP_DMA);
+	if (!data->fwbuf)
+		return -ENOMEM;
 
 	ret = device_property_read_string(dev, "firmware-name", &data->fw_name);
 	if (ret)
 		return dev_err_probe(dev, ret, "missing firmware-name\n");
 
+	/*
+	 * Match vendor 4.19 mtk_chip_config (cs_setuptime=25 @ 109.2 MHz,
+	 * cfg0=0x00180007, cfg1 low=0x07, SPI_MODE_0, MSB first).
+	 */
+	spi->bits_per_word = 8;
+	spi->mode = SPI_MODE_0;
+	spi->cs_setup.value = 230;
+	spi->cs_setup.unit = SPI_DELAY_UNIT_NSECS;
+	spi->cs_hold.value = 73;
+	spi->cs_hold.unit = SPI_DELAY_UNIT_NSECS;
+	spi->cs_inactive.value = 73;
+	spi->cs_inactive.unit = SPI_DELAY_UNIT_NSECS;
+	ret = spi_setup(spi);
+	if (ret)
+		return dev_err_probe(dev, ret, "spi_setup failed\n");
+
 	data->dev = dev;
+	data->spi = spi;
 	data->irq = spi->irq;
-	data->mem_map = data->chip->memory_map;
-	data->regmap = devm_regmap_init(dev, NULL, spi, &nvt_ts_spi_regmap_conf);
-	if (IS_ERR(data->regmap))
-		return PTR_ERR(data->regmap);
 
 	data->regulators[0].supply = "vcc";
 	data->regulators[1].supply = "iovcc";
@@ -629,9 +736,8 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	INIT_DELAYED_WORK(&data->init_work, nvt_ts_spi_init_work);
 	dev_set_drvdata(dev, data);
 
-	/* Defer firmware load so /odm can finish mounting on Android. */
-	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s)\n",
-		 data->irq, data->fw_name);
+	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s, hz=%u)\n",
+		 data->irq, data->fw_name, spi->max_speed_hz);
 	schedule_delayed_work(&data->init_work, msecs_to_jiffies(2000));
 	return 0;
 }
@@ -645,39 +751,14 @@ static void nvt_ts_spi_remove(struct spi_device *spi)
 		disable_irq(data->irq);
 }
 
-static const struct nvt_ts_spi_memory_map nvt_nt36672c_memory_map = {
-	.event_buffer = 0x22d00,
-	.software_reset_n8 = 0x3f0fe,
-	.spi_rd_fast = 0x3f310,
-	.bootloader_crc_enable = 0x3f30e,
-	.boot_ready = 0x3f10d,
-	.length = {
-		.ilm = 0x3f118,
-		.dlm = 0x3f130,
-	},
-	.destination = {
-		.ilm = 0x3f128,
-		.dlm = 0x3f12c,
-	},
-	.golden_checksum = {
-		.ilm = 0x3f100,
-		.dlm = 0x3f104,
-	},
-};
-
-static const struct nvt_ts_spi_chip_data nvt_nt36672c_ts_data = {
-	.memory_map = &nvt_nt36672c_memory_map,
-	.strict_id = false,
-};
-
 static const struct of_device_id nvt_ts_spi_of_match[] = {
-	{ .compatible = "novatek,nt36672c-ts", .data = &nvt_nt36672c_ts_data },
+	{ .compatible = "novatek,nt36672c-ts" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, nvt_ts_spi_of_match);
 
 static const struct spi_device_id nvt_ts_spi_id[] = {
-	{ "nt36672c-ts", (kernel_ulong_t)&nvt_nt36672c_ts_data },
+	{ "nt36672c-ts", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, nvt_ts_spi_id);
