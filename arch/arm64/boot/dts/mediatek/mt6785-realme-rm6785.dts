@@ -157,29 +157,40 @@
 };
 
 /*
- * Keep LK's active video link, scanout buffers, and SMI/LARB clocks intact
- * during Phase 1 bring-up.
+ * Phase 2B: full native DRM display pipeline (3-lane C-PHY).
+ * Keep unused ovl_2l1 and rdma1 disabled.
  */
-&ovl0 { status = "disabled"; };
-&ovl_2l0 { status = "disabled"; };
 &ovl_2l1 { status = "disabled"; };
-&rdma0 { status = "disabled"; };
 &rdma1 { status = "disabled"; };
 
 &rm6785_dsi0 {
 	status = "okay";
-	mediatek,keep-boot-video;
+	mediatek,cphy;
 
 	nt36672c_panel: panel@0 {
 		compatible = "novatek,nt36672c-rm6785";
 		reg = <0>;
 		width-mm = <68>;
 		height-mm = <150>;
+		reset-gpios = <&pio 44 GPIO_ACTIVE_HIGH>;
+		enp-gpios = <&pio 23 GPIO_ACTIVE_HIGH>;
+		enn-gpios = <&pio 202 GPIO_ACTIVE_HIGH>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
 	};
+};
+
+&dsi0_out {
+	remote-endpoint = <&panel_in>;
 };
 
 &mipi_tx0 {
 	status = "okay";
+	mediatek,cphy;
 };
 
 &rm6785_spi3 {
@@ -215,14 +226,6 @@
 			output-high;
 		};
 	};
-};
-
-&smi_common {
-	mediatek,keep-boot-video;
-};
-
-&larb0 {
-	mediatek,keep-boot-video;
 };
 
 /* Remove unused sibling-board camera endpoints inherited from mt6785.dtsi. */

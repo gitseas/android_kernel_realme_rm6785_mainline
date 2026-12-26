@@ -29,6 +29,7 @@ struct mtk_mipi_tx {
 	u32 data_rate;
 	u32 mipitx_drive;
 	u32 rt_code[5];
+	bool cphy;
 	const struct mtk_mipitx_data *driver_data;
 	struct clk_hw pll_hw;
 };

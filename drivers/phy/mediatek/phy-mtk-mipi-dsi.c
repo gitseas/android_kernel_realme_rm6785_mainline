@@ -125,6 +125,8 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	if (!mipi_tx->driver_data)
 		return -ENODEV;
 
+	mipi_tx->cphy = of_property_read_bool(dev->of_node, "mediatek,cphy");
+
 	mipi_tx->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mipi_tx->regs))
 		return PTR_ERR(mipi_tx->regs);
