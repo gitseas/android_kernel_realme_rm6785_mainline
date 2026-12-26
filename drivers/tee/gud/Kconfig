@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Trustonic (Kinibi / MobiCore) TEE driver configuration
+#
+config TRUSTONIC_TEE_SUPPORT
+	tristate "Enable Trustonic TEE Support"
+	depends on ARM || ARM64
+	depends on OF
+	help
+	  Enable Trustonic Kinibi (MobiCore) TEE driver (/dev/mobicore and
+	  /dev/mobicore-user) used on realme MT6785 devices for Keymaster,
+	  Gatekeeper, and TA communication.
+
+config TRUSTONIC_TEE_VERSION
+	string "Trustonic TEE Version"
+	depends on TRUSTONIC_TEE_SUPPORT
+	default "500"
+
+config TRUSTONIC_TEE_DEBUG
+	bool "Trustonic TEE driver debug mode"
+	depends on TRUSTONIC_TEE_SUPPORT
+	default n

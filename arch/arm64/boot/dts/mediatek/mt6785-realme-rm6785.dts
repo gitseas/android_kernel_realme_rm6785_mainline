@@ -145,6 +145,12 @@
 		compatible = "mediatek,debug-kinfo";
 	};
 
+	/* Trustonic Kinibi (MobiCore) TEE secure-world interrupt (4.19 DTB). */
+	mobicore {
+		compatible = "trustonic,mobicore";
+		interrupts = <GIC_SPI 89 IRQ_TYPE_EDGE_RISING>;
+	};
+
 	spm_kick: spm-kick {
 		compatible = "mediatek,mt6785-spm-kick";
 	};

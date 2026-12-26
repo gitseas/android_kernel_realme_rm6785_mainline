@@ -9,3 +9,4 @@ obj-$(CONFIG_AMDTEE) += amdtee/
 obj-$(CONFIG_ARM_TSTEE) += tstee/
 obj-$(CONFIG_QCOMTEE) += qcomtee/
 obj-$(CONFIG_MICROTRUST_TEEI) += microtrust/
+obj-$(CONFIG_TRUSTONIC_TEE_SUPPORT) += gud/
