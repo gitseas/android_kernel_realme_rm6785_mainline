@@ -70,8 +70,7 @@ static inline long gup_local(struct mm_struct *mm, uintptr_t start,
 		gup_flags |= FOLL_WRITE;
 
 	if (current->mm && mm == current->mm)
-		return get_user_pages(start, nr_pages,
-				      gup_flags | FOLL_LONGTERM, pages);
+		return get_user_pages(start, nr_pages, gup_flags, pages);
 
 	return get_user_pages_remote(mm, start, nr_pages, gup_flags,
 			pages, NULL);
