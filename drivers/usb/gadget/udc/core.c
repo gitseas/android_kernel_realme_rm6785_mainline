@@ -1421,8 +1421,19 @@ int usb_add_gadget(struct usb_gadget *gadget)
 	udc->dev.class = &udc_class;
 	udc->dev.groups = usb_udc_attr_groups;
 	udc->dev.parent = gadget->dev.parent;
-	ret = dev_set_name(&udc->dev, "%s",
-			kobject_name(&gadget->dev.parent->kobj));
+	{
+		const char *parent_name = kobject_name(&gadget->dev.parent->kobj);
+
+		/*
+		 * RM6785 bring-up compat: VoltageOS 6.4 vendor.prop sets
+		 * vendor.usb.controller=usb0 and android.hardware.usb.gadget
+		 * monitors /sys/class/udc/usb0 directly.
+		 */
+		if (IS_ENABLED(CONFIG_USB_CONFIGFS_ANDROID_UNBIND) &&
+		    !strcmp(parent_name, "11201000.usb"))
+			parent_name = "usb0";
+		ret = dev_set_name(&udc->dev, "%s", parent_name);
+	}
 	if (ret)
 		goto err_put_udc;
 

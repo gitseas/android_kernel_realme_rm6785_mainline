@@ -21,6 +21,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
@@ -636,6 +637,17 @@ static int enter_state(suspend_state_t state)
 int pm_suspend(suspend_state_t state)
 {
 	int error;
+
+	/*
+	 * RM6785 7.3.4 bring-up: full deep suspend currently hangs the SoC
+	 * (see mtk-cpuhp-sip.c). Block suspend entry until CPU offlining /
+	 * wakeup sources are brought up.
+	 */
+	if (of_machine_is_compatible("realme,rm6785")) {
+		pr_warn_ratelimited("blocking suspend(%d) on RM6785 bring-up\n",
+				    state);
+		return -EBUSY;
+	}
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
