@@ -115,4 +115,24 @@ config MTK_SPM_MT6785_KICK
 	  26 MHz request and the AP's own MD source request are only observable
 	  while that firmware runs.
 
+config RM6785_MALI_COMPAT
+	bool "RM6785 Mali r25p0 / GED / ION compatibility layer (MT6785)"
+	depends on ARCH_MEDIATEK && ARM64
+	help
+	  Enable MT6785 MFG power/clock bring-up, /proc/ged Gralloc Extra
+	  bridge, /dev/ion dma-buf shim, and ARM Mali Bifrost r25p0/r26p0
+	  (/dev/mali0) for unmodified vendor Android userspace blobs.
+
+config MALI_MIDGARD
+	bool "ARM Mali Bifrost/Midgard r25p0 GPU driver (RM6785 MT6785)"
+	depends on RM6785_MALI_COMPAT && SYNC_FILE=y
+	help
+	  Port of ARM Mali Bifrost r25p0/r26p0 kbase driver for MT6785
+	  Mali-G76 MC4 (/dev/mali0).
+
+config MALI_REAL_HW
+	bool "Mali real hardware"
+	depends on MALI_MIDGARD
+	default y
+
 endmenu

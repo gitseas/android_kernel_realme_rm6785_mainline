@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: GPL-2.0-only
+mali_kbase-y += platform/begonia/mali_kbase_config_begonia.o

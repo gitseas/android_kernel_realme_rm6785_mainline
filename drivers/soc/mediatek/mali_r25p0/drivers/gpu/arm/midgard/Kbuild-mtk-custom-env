@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+CONFIG_MALI_MIDGARD := y
+CONFIG_MALI_REAL_HW := y
+CONFIG_MALI_PLATFORM_NAME := begonia
+CONFIG_MALI_DEBUG := n
+
+ccflags-y += -include $(src)/mali_linux7_compat.h
+ccflags-y += -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations
+subdir-ccflags-y += -include $(src)/mali_linux7_compat.h
+subdir-ccflags-y += -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations
+ccflags-y += -DMTK_ATOM_FRAME_NR
+subdir-ccflags-y += -DMTK_ATOM_FRAME_NR

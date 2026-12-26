@@ -11,3 +11,7 @@ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 obj-$(CONFIG_MTK_SPM_MT6785_KICK) += mtk-spm-mt6785.o
 obj-$(CONFIG_MTK_CPUHP_SIP) += mtk-cpuhp-sip.o
+obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-mali-mfg.o
+obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-ged.o
+obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-ion.o
+obj-$(CONFIG_MALI_MIDGARD) += mali_r25p0/drivers/gpu/arm/midgard/
