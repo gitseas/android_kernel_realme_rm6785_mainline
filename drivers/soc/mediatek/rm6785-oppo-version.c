@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal /proc/oppoVersion/* compatibility nodes for realme RM6785 (20682)
+ * Minimal /proc/oppoVersion/ compatibility nodes for realme RM6785 (20682)
  * vendor blobs on mainline Linux 7.3.4.
  *
  * libaudio_param_parser-vnd.so opens /proc/oppoVersion/{prjVersion,prjName,
