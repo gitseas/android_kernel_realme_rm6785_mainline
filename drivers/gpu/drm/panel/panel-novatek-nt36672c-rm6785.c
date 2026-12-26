@@ -12,6 +12,7 @@
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/of.h>
 
@@ -30,6 +31,7 @@ struct nt36672c_rm6785 {
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *enp_gpio;
 	struct gpio_desc *enn_gpio;
+	struct led_classdev lcd_led;
 	bool keep_boot_video;
 	bool resume_needed;
 };
@@ -361,6 +363,20 @@ static const struct backlight_ops nt36672c_rm6785_bl_ops = {
 	.update_status = nt36672c_rm6785_bl_update,
 };
 
+static int nt36672c_rm6785_led_set(struct led_classdev *cdev,
+				   enum led_brightness val)
+{
+	struct nt36672c_rm6785 *ctx = container_of(cdev,
+						   struct nt36672c_rm6785,
+						   lcd_led);
+	u16 level = clamp_t(u16, (u16)val, 0, NT36672C_MAX_BRIGHTNESS);
+
+	if (ctx->panel.backlight)
+		return backlight_device_set_brightness(ctx->panel.backlight,
+						       level);
+	return nt36672c_write_brightness(ctx->dsi, level);
+}
+
 static int nt36672c_rm6785_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -427,6 +443,14 @@ static int nt36672c_rm6785_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "failed to register backlight\n");
+
+	/* Expose /sys/class/leds/lcd-backlight for Android lights HAL. */
+	ctx->lcd_led.name = "lcd-backlight";
+	ctx->lcd_led.max_brightness = NT36672C_MAX_BRIGHTNESS;
+	ctx->lcd_led.brightness = 768;
+	ctx->lcd_led.brightness_set_blocking = nt36672c_rm6785_led_set;
+	if (devm_led_classdev_register(dev, &ctx->lcd_led))
+		dev_warn(dev, "failed to register lcd-backlight LED class\n");
 
 	drm_panel_add(&ctx->panel);
 

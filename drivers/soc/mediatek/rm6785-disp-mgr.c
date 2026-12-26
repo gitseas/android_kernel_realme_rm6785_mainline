@@ -689,9 +689,37 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 		writel(readl(ovl + 0x02cU) | BIT(l), ovl + 0x02cU);
 		writel(0x1U, ovl + 0x00cU);
 		/* AFBC (Mali) must NOT set PVRIC bits in OVL_FBDC_CFG1! */
-		con = (2U << 12) | BIT(8) | 0xffU;
-		if (bg_fmt_needs_rb_swap(cfg->src_fmt))
-			con |= BIT(24);
+		switch (cfg->src_fmt) {
+		case DISP_FORMAT_PRGBA8888:
+			con = (3U << 12) | BIT(23) | BIT(25);
+			break;
+		case DISP_FORMAT_PARGB8888:
+			con = (3U << 12) | BIT(23) | BIT(24);
+			break;
+		case DISP_FORMAT_PABGR8888:
+			con = (3U << 12) | BIT(23) | BIT(24) | BIT(25);
+			break;
+		case DISP_FORMAT_PBGRA8888:
+			con = (3U << 12) | BIT(23);
+			break;
+		case DISP_FORMAT_ARGB8888:
+			con = (3U << 12) | BIT(24);
+			break;
+		case DISP_FORMAT_ABGR8888:
+		case DISP_FORMAT_XBGR8888:
+			con = (3U << 12);
+			break;
+		case DISP_FORMAT_BGRA8888:
+		case DISP_FORMAT_BGRX8888:
+			con = (2U << 12);
+			break;
+		case DISP_FORMAT_RGBA8888:
+		case DISP_FORMAT_RGBX8888:
+		default:
+			con = (2U << 12) | BIT(24);
+			break;
+		}
+		con |= BIT(8) | 0xffU;
 		writel(con, ovl + BG_OVL_L0_CON + l_off);
 		writel((h_align << 16) | w_align, ovl + BG_OVL_L0_SRC_SIZE + l_off);
 		writel((dst_y << 16) | dst_x, ovl + BG_OVL_L0_OFFSET + l_off);
