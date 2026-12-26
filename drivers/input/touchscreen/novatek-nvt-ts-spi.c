@@ -226,6 +226,13 @@ static int nvt_ts_spi_upload_firmware(struct nvt_ts_spi_data *data,
 	if (ret)
 		return ret;
 
+	{
+		u8 id[6] = {};
+
+		if (!regmap_raw_read(data->regmap, 0x1f64e, id, sizeof(id)))
+			dev_info(dev, "chip id: %*ph\n", (int)sizeof(id), id);
+	}
+
 	ret = nvt_ts_spi_upload_partition(dev, data->regmap, fw_data, fw_size,
 					  ilm_sram, ilm_size, ilm_bin);
 	if (ret)
@@ -279,80 +286,114 @@ static int nvt_ts_spi_upload_firmware(struct nvt_ts_spi_data *data,
 	if (ret)
 		return ret;
 
+	msleep(5);
+
 	ret = regmap_read_poll_timeout(data->regmap,
 				       mm->event_buffer | NVT_TS_RESET_STATUS_START,
-				       status, status == 0xa0, 10000, 100000);
+				       status, status >= 0xa0 && status <= 0xaf,
+				       10000, 1000000);
 	if (ret)
 		dev_err(dev, "firmware boot timeout, status=0x%02x\n", status);
 
 	return ret;
 }
 
-static int nvt_ts_spi_xfer(struct spi_device *spi, u32 page_addr, u8 cmd,
-			   struct spi_transfer *xfers, size_t num_xfers)
+static int nvt_ts_spi_raw_tx(struct spi_device *spi, const u8 *src, size_t len)
 {
-	struct spi_transfer cmd_xfer = { .tx_buf = &cmd, .len = 1 };
-	u8 page_buf[] = { 0xff, page_addr >> 8, page_addr };
-	struct spi_transfer page_xfer = {
-		.tx_buf = page_buf,
-		.len = ARRAY_SIZE(page_buf),
-		.cs_change = 1,
-	};
+	u8 *tx_buf;
+	struct spi_transfer xfer;
 	struct spi_message msg;
-	size_t i;
+	int ret;
+
+	tx_buf = kmalloc(len, GFP_KERNEL | GFP_DMA);
+	if (!tx_buf)
+		return -ENOMEM;
+
+	memcpy(tx_buf, src, len);
+	memset(&xfer, 0, sizeof(xfer));
+	xfer.tx_buf = tx_buf;
+	xfer.len = len;
 
 	spi_message_init(&msg);
-	if (page_addr)
-		spi_message_add_tail(&page_xfer, &msg);
-	spi_message_add_tail(&cmd_xfer, &msg);
-	for (i = 0; i < num_xfers; i++)
-		spi_message_add_tail(&xfers[i], &msg);
-
-	return spi_sync(spi, &msg);
+	spi_message_add_tail(&xfer, &msg);
+	ret = spi_sync(spi, &msg);
+	kfree(tx_buf);
+	return ret;
 }
 
-static int nvt_ts_spi_reg_xfer(struct spi_device *spi, const void *reg_buf,
-			       bool write, struct spi_transfer *xfers,
-			       size_t num_xfers)
+static int nvt_ts_spi_set_page(struct spi_device *spi, u32 addr)
 {
-	u32 reg = *(const u32 *)reg_buf;
-	u32 page_addr = reg >> 7;
-	u8 cmd = reg & GENMASK(6, 0);
+	u8 buf[3] = { 0xff, (addr >> 15) & 0xff, (addr >> 7) & 0xff };
 
-	if (write)
-		cmd |= BIT(7);
-
-	return nvt_ts_spi_xfer(spi, page_addr, cmd, xfers, num_xfers);
+	return nvt_ts_spi_raw_tx(spi, buf, sizeof(buf));
 }
 
 static int nvt_ts_spi_read(void *context, const void *reg_buf, size_t reg_size,
 			   void *val_buf, size_t val_size)
 {
 	struct spi_device *spi = to_spi_device(context);
-	u8 status = 0;
-	struct spi_transfer xfers[] = {
-		{ .rx_buf = &status, .len = 1 },
-		{ .rx_buf = val_buf, .len = val_size },
-	};
+	u32 reg = *(const u32 *)reg_buf;
+	size_t total = val_size + 2; /* cmd + 1 dummy byte + val_size */
+	u8 *tx_buf, *rx_buf;
+	struct spi_transfer xfer;
+	struct spi_message msg;
 	int ret;
 
-	ret = nvt_ts_spi_reg_xfer(spi, reg_buf, false, xfers, ARRAY_SIZE(xfers));
+	ret = nvt_ts_spi_set_page(spi, reg);
 	if (ret)
 		return ret;
-	if (status != 0xff)
-		return -EIO;
-	return 0;
+
+	tx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
+	rx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
+	if (!tx_buf || !rx_buf) {
+		kfree(tx_buf);
+		kfree(rx_buf);
+		return -ENOMEM;
+	}
+
+	memset(tx_buf, 0xff, total);
+	tx_buf[0] = reg & GENMASK(6, 0);
+	memset(rx_buf, 0xff, total);
+
+	memset(&xfer, 0, sizeof(xfer));
+	xfer.tx_buf = tx_buf;
+	xfer.rx_buf = rx_buf;
+	xfer.len = total;
+
+	spi_message_init(&msg);
+	spi_message_add_tail(&xfer, &msg);
+	ret = spi_sync(spi, &msg);
+	if (!ret)
+		memcpy(val_buf, rx_buf + 2, val_size);
+
+	kfree(tx_buf);
+	kfree(rx_buf);
+	return ret;
 }
 
 static int nvt_ts_spi_write(void *context, const void *data, size_t count)
 {
 	struct spi_device *spi = to_spi_device(context);
-	struct spi_transfer xfer = {
-		.tx_buf = data + sizeof(u32),
-		.len = count - sizeof(u32),
-	};
+	u32 reg = *(const u32 *)data;
+	size_t val_len = count - sizeof(u32);
+	size_t total = val_len + 1;
+	u8 *tx_buf;
+	int ret;
 
-	return nvt_ts_spi_reg_xfer(spi, data, true, &xfer, 1);
+	ret = nvt_ts_spi_set_page(spi, reg);
+	if (ret)
+		return ret;
+
+	tx_buf = kmalloc(total, GFP_KERNEL | GFP_DMA);
+	if (!tx_buf)
+		return -ENOMEM;
+
+	tx_buf[0] = (reg & GENMASK(6, 0)) | BIT(7);
+	memcpy(tx_buf + 1, data + sizeof(u32), val_len);
+
+	ret = nvt_ts_spi_raw_tx(spi, tx_buf, total);
+	kfree(tx_buf);
+	return ret;
 }
 
 static const struct regmap_config nvt_ts_spi_regmap_conf = {
@@ -567,6 +608,8 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	dev_set_drvdata(dev, data);
 
 	/* Defer firmware load so /odm can finish mounting on Android. */
+	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s)\n",
+		 data->irq, data->fw_name);
 	schedule_delayed_work(&data->init_work, msecs_to_jiffies(2000));
 	return 0;
 }
