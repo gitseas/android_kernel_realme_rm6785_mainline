@@ -14,4 +14,5 @@ obj-$(CONFIG_MTK_CPUHP_SIP) += mtk-cpuhp-sip.o
 obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-mali-mfg.o
 obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-ged.o
 obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-ion.o
+obj-$(CONFIG_RM6785_MALI_COMPAT) += rm6785-disp-mgr.o
 obj-$(CONFIG_MALI_MIDGARD) += mali_r25p0/drivers/gpu/arm/midgard/
