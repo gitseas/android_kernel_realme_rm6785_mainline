@@ -287,6 +287,24 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 
 	mutex_lock(&gi->lock);
 
+	/*
+	 * RM6785 bring-up compat: VoltageOS 6.4 vendor.prop sets
+	 * vendor.usb.controller=usb0 for the stock 4.19 driver, while mainline
+	 * mtu3 registers UDC "11201000.usb". Revert once the ROM sets the
+	 * mainline UDC name.
+	 */
+	if (IS_ENABLED(CONFIG_USB_CONFIGFS_ANDROID_UNBIND) &&
+	    !strcmp(name, "usb0")) {
+		char *mapped = kstrdup("11201000.usb", GFP_KERNEL);
+
+		if (!mapped) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		kfree(name);
+		name = mapped;
+	}
+
 	/* Android clears UDC even when the first function is still pending. */
 	android_unbind = IS_ENABLED(CONFIG_USB_CONFIGFS_ANDROID_UNBIND) &&
 			 !strcmp(name, "none");
