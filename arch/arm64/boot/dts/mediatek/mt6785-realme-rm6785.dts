@@ -265,6 +265,14 @@
 &cpu6 { proc-supply = <&mt6359_vproc1_buck_reg>; };
 &cpu7 { proc-supply = <&mt6359_vproc1_buck_reg>; };
 
+&mfg {
+	domain-supply = <&mt6359_vpu_buck_reg>;
+};
+
+&mfg_async {
+	domain-supply = <&mt6359_vgpu11_buck_reg>;
+};
+
 /* ---------------------------------------------------------------- storage */
 
 &ufshci {

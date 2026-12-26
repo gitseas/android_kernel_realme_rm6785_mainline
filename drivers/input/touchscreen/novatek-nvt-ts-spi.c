@@ -422,6 +422,9 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 	ret = request_firmware(&fw, data->fw_name, dev);
 	if (ret) {
 		if (ret == -ENOENT && ++data->retries < NVT_TS_FW_MAX_RETRIES) {
+			if (data->retries == 1 || data->retries == 10)
+				dev_info(dev, "waiting for firmware %s (try %d)\n",
+					 data->fw_name, data->retries);
 			schedule_delayed_work(&data->init_work,
 					      msecs_to_jiffies(NVT_TS_FW_RETRY_MS));
 			return;
