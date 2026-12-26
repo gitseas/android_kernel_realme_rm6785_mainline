@@ -458,7 +458,8 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 	const struct firmware *fw = NULL;
 	struct device *dev = data->dev;
 	struct input_dev *input;
-	int ret, width, height, irq_type;
+	int ret, irq_type;
+	u32 width, height;
 
 	ret = request_firmware(&fw, data->fw_name, dev);
 	if (ret) {
@@ -502,15 +503,36 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 		return;
 	}
 
-	width = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_WIDTH]);
-	height = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_HEIGHT]);
-	data->max_touches = data->buf[NVT_TS_PARAMS_MAX_TOUCH];
-	irq_type = data->buf[NVT_TS_PARAMS_IRQ_TYPE];
+	if (data->chip->strict_id) {
+		width = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_WIDTH]);
+		height = get_unaligned_be16(&data->buf[NVT_TS_PARAMS_HEIGHT]);
+		data->max_touches = data->buf[NVT_TS_PARAMS_MAX_TOUCH];
+		irq_type = data->buf[NVT_TS_PARAMS_IRQ_TYPE];
+	} else {
+		/*
+		 * Oppo/Realme NT36672C firmware uses EVENT_MAP_FWINFO:
+		 * buf[0]=fw_ver, buf[1]=~fw_ver (sum == 0xff), and panel
+		 * dimensions come from DT rather than buf[4..7].
+		 */
+		if ((data->buf[0] + data->buf[1]) != 0xff) {
+			dev_err(dev, "invalid FW info: %*ph\n",
+				NVT_TS_PARAMS_SIZE, data->buf);
+			return;
+		}
+		if (device_property_read_u32(dev, "touchscreen-size-x", &width))
+			width = 1080;
+		if (device_property_read_u32(dev, "touchscreen-size-y", &height))
+			height = 2400;
+		data->max_touches = data->buf[NVT_TS_PARAMS_MAX_TOUCH];
+		if (!data->max_touches || data->max_touches > NVT_TS_MAX_TOUCHES)
+			data->max_touches = NVT_TS_MAX_TOUCHES;
+		irq_type = data->buf[NVT_TS_PARAMS_IRQ_TYPE];
+		if (irq_type >= ARRAY_SIZE(nvt_ts_spi_irq_type))
+			irq_type = 1; /* IRQF_TRIGGER_FALLING */
+	}
 
-	dev_info(dev, "params: %dx%d touches=%d irq_type=%d wake=0x%02x id=0x%02x\n",
-		 width, height, data->max_touches, irq_type,
-		 data->buf[NVT_TS_PARAMS_WAKE_TYPE],
-		 data->buf[NVT_TS_PARAMS_CHIP_ID]);
+	dev_info(dev, "fw_ver=0x%02x %dx%d touches=%d irq_type=%d\n",
+		 data->buf[0], width, height, data->max_touches, irq_type);
 
 	if (!width || !height || width > NVT_TS_MAX_SIZE ||
 	    height > NVT_TS_MAX_SIZE || !data->max_touches ||
