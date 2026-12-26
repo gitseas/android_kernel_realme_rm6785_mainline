@@ -184,6 +184,7 @@
 
 &rm6785_spi3 {
 	status = "okay";
+	mediatek,pad-select = <0>;
 
 	touchscreen@0 {
 		compatible = "novatek,nt36672c-ts";
