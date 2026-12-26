@@ -131,6 +131,11 @@
 				       <3679700 10>, <3630500 5>, <2942000 0>;
 	};
 
+	/* Required by MT6785 Little Kernel (matches mt6785-mainline 7e25c308). */
+	scp: scp {
+		compatible = "mediatek,scp";
+	};
+
 	vibrator: vibrator {
 		compatible = "mediatek,vibrator";
 		vibr-supply = <&mt6359_vibr_ldo_reg>;
