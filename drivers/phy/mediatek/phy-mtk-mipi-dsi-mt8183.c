@@ -85,7 +85,7 @@ static int mtk_mipi_tx_pll_enable(struct clk_hw *hw)
 		writel(0x00000007, base + MIPITX_PHY_SEL3);
 		writel(0x00ff12e0, base + MIPITX_PLL_CON4);
 		writel(0x3fff0088, base + MIPITX_LANE_CON);
-		usleep_range(30, 100);
+		udelay(30);
 		writel(0x3fff00c8, base + MIPITX_LANE_CON);
 	} else {
 		mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
