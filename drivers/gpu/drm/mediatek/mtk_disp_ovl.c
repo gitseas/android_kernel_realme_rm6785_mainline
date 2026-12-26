@@ -391,10 +391,16 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
 }
 
+extern bool rm6785_disp_owns_ovl0(void);
+
 void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
 		       struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	/* Keep OVL0 L0 under rm6785-disp-mgr AFBC ownership when active. */
+	if (idx == 0 && rm6785_disp_owns_ovl0())
+		return;
 
 	mtk_ddp_write_mask(cmdq_pkt, 0, &ovl->cmdq_reg, ovl->regs,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
@@ -506,6 +512,14 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int blend_mode = state->base.pixel_blend_mode;
 	unsigned int ignore_pixel_alpha = 0;
 	unsigned int con;
+
+	/*
+	 * Once Android HWC switches OVL0 L0 to zero-copy AFBC scanout, ignore
+	 * fbdev/DRM atomic commits on L0 so wake-up (drm_fb_helper_blank(0))
+	 * cannot overwrite OVL0_L0_CON/ADDR with linear fb0 and cause tearing.
+	 */
+	if (idx == 0 && rm6785_disp_owns_ovl0())
+		return;
 
 	if (!pending->enable) {
 		mtk_ovl_layer_off(dev, idx, cmdq_pkt);

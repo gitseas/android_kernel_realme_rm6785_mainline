@@ -36,6 +36,18 @@ struct nt36672c_rm6785 {
 	bool resume_needed;
 };
 
+static struct nt36672c_rm6785 *g_rm6785_panel;
+
+int rm6785_panel_set_bl_blank(bool blank);
+int rm6785_panel_set_bl_blank(bool blank)
+{
+	if (!g_rm6785_panel || !g_rm6785_panel->panel.backlight)
+		return -ENODEV;
+	return backlight_device_set_brightness(g_rm6785_panel->panel.backlight,
+					     blank ? 0 : 768);
+}
+EXPORT_SYMBOL_GPL(rm6785_panel_set_bl_blank);
+
 static inline struct nt36672c_rm6785 *to_nt36672c(struct drm_panel *panel)
 {
 	return container_of(panel, struct nt36672c_rm6785, panel);
@@ -398,6 +410,7 @@ static int nt36672c_rm6785_probe(struct mipi_dsi_device *dsi)
 	ctx->keep_boot_video = of_property_read_bool(dsi->host->dev->of_node,
 						     "mediatek,keep-boot-video");
 	mipi_dsi_set_drvdata(dsi, ctx);
+	g_rm6785_panel = ctx;
 
 	dsi->lanes = 3;
 	dsi->format = MIPI_DSI_FMT_RGB888;

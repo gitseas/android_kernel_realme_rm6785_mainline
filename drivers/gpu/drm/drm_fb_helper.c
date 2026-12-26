@@ -184,8 +184,16 @@ static void drm_fb_helper_dpms(struct fb_info *info, int dpms_mode)
  * @blank: desired blanking state
  * @info: fbdev registered by the helper
  */
+extern bool rm6785_disp_owns_ovl0(void);
+extern int rm6785_panel_set_bl_blank(bool blank);
+
 int drm_fb_helper_blank(int blank, struct fb_info *info)
 {
+	if (rm6785_disp_owns_ovl0()) {
+		rm6785_panel_set_bl_blank(blank != FB_BLANK_UNBLANK);
+		return 0;
+	}
+
 	if (oops_in_progress)
 		return -EBUSY;
 

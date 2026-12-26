@@ -411,6 +411,7 @@ struct multi_configs {
 #define BG_DISP_DEFAULT_PITCH	(1088U * 4U)
 #define BG_DISP_VSYNC_NS	16666667ULL
 #define BG_DISP_MAX_SLOTS	64
+#define BG_ZC_RING_SIZE		16
 
 struct bg_buf_slot {
 	bool used;
@@ -438,11 +439,13 @@ struct bg_disp_state {
 	u32 ping_pong;
 	bool fbdc_active;
 	bool zc_init_done;
+	u32 last_con;
+	dma_addr_t last_iova;
 	struct device *ovl_dev;
-	struct dma_buf *zc_buf[4];
-	struct dma_buf_attachment *zc_att[4];
-	struct sg_table *zc_sgt[4];
-	dma_addr_t zc_iova[4];
+	struct dma_buf *zc_buf[BG_ZC_RING_SIZE];
+	struct dma_buf_attachment *zc_att[BG_ZC_RING_SIZE];
+	struct sg_table *zc_sgt[BG_ZC_RING_SIZE];
+	dma_addr_t zc_iova[BG_ZC_RING_SIZE];
 	int zc_idx;
 	void __iomem *ovl_regs;
 	void __iomem *rdma_regs;
@@ -470,6 +473,13 @@ struct bg_disp_state {
 };
 
 static struct bg_disp_state *g_disp;
+
+bool rm6785_disp_owns_ovl0(void);
+bool rm6785_disp_owns_ovl0(void)
+{
+	return g_disp && g_disp->fbdc_active;
+}
+EXPORT_SYMBOL_GPL(rm6785_disp_owns_ovl0);
 
 static const char *bg_fence_driver_name(struct dma_fence *f)
 {
@@ -658,6 +668,43 @@ static bool bg_fmt_needs_rb_swap(enum DISP_FORMAT fmt)
 #define BG_OVL_L0_HDR_PITCH	0xF48U
 #define BG_OVL_LAYER_STRIDE	0x20U
 
+static u32 bg_ovl_con_for_fmt(enum DISP_FORMAT fmt)
+{
+	u32 con;
+
+	switch (fmt) {
+	case DISP_FORMAT_PRGBA8888:
+		con = (3U << 12) | BIT(23) | BIT(25);
+		break;
+	case DISP_FORMAT_PARGB8888:
+		con = (3U << 12) | BIT(23) | BIT(24);
+		break;
+	case DISP_FORMAT_PABGR8888:
+		con = (3U << 12) | BIT(23) | BIT(24) | BIT(25);
+		break;
+	case DISP_FORMAT_PBGRA8888:
+		con = (3U << 12) | BIT(23);
+		break;
+	case DISP_FORMAT_ARGB8888:
+		con = (3U << 12) | BIT(24);
+		break;
+	case DISP_FORMAT_ABGR8888:
+	case DISP_FORMAT_XBGR8888:
+		con = (3U << 12);
+		break;
+	case DISP_FORMAT_BGRA8888:
+	case DISP_FORMAT_BGRX8888:
+		con = (2U << 12);
+		break;
+	case DISP_FORMAT_RGBA8888:
+	case DISP_FORMAT_RGBX8888:
+	default:
+		con = (2U << 12) | BIT(24);
+		break;
+	}
+	return con | BIT(8) | 0xffU;
+}
+
 static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
 				u32 src_w, u32 src_h, u32 src_pitch_bytes)
 {
@@ -678,7 +725,7 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 	u32 dst_x = min_t(u32, cfg->tgt_offset_x, BG_DISP_W);
 	u32 dst_y = min_t(u32, cfg->tgt_offset_y, BG_DISP_H);
 	u32 old_pitch = readl(ovl + BG_OVL_L0_PITCH + l_off);
-	u32 con;
+	u32 con = bg_ovl_con_for_fmt(cfg->src_fmt);
 
 	if (!g_disp->fbdc_active) {
 		if (g_disp->mmsys_regs)
@@ -689,38 +736,8 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 		writel(readl(ovl + 0x02cU) | BIT(l), ovl + 0x02cU);
 		writel(0x1U, ovl + 0x00cU);
 		/* AFBC (Mali) must NOT set PVRIC bits in OVL_FBDC_CFG1! */
-		switch (cfg->src_fmt) {
-		case DISP_FORMAT_PRGBA8888:
-			con = (3U << 12) | BIT(23) | BIT(25);
-			break;
-		case DISP_FORMAT_PARGB8888:
-			con = (3U << 12) | BIT(23) | BIT(24);
-			break;
-		case DISP_FORMAT_PABGR8888:
-			con = (3U << 12) | BIT(23) | BIT(24) | BIT(25);
-			break;
-		case DISP_FORMAT_PBGRA8888:
-			con = (3U << 12) | BIT(23);
-			break;
-		case DISP_FORMAT_ARGB8888:
-			con = (3U << 12) | BIT(24);
-			break;
-		case DISP_FORMAT_ABGR8888:
-		case DISP_FORMAT_XBGR8888:
-			con = (3U << 12);
-			break;
-		case DISP_FORMAT_BGRA8888:
-		case DISP_FORMAT_BGRX8888:
-			con = (2U << 12);
-			break;
-		case DISP_FORMAT_RGBA8888:
-		case DISP_FORMAT_RGBX8888:
-		default:
-			con = (2U << 12) | BIT(24);
-			break;
-		}
-		con |= BIT(8) | 0xffU;
 		writel(con, ovl + BG_OVL_L0_CON + l_off);
+		g_disp->last_con = con;
 		writel((h_align << 16) | w_align, ovl + BG_OVL_L0_SRC_SIZE + l_off);
 		writel((dst_y << 16) | dst_x, ovl + BG_OVL_L0_OFFSET + l_off);
 		writel(BIT(20) | ((pitch_x8 >> 16) & 0xfU),
@@ -741,6 +758,24 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 		return;
 	}
 
+	if (con != g_disp->last_con || readl(ovl + BG_OVL_L0_CON + l_off) != con) {
+		writel(con, ovl + BG_OVL_L0_CON + l_off);
+		g_disp->last_con = con;
+		pr_info("OVL0 L%u fmt updated: fmt=%#x con=%#x\n", l, cfg->src_fmt, con);
+	}
+	{
+		u32 want_dp = BIT(0) | BIT(24) | BIT(25) | BIT(26) | BIT(4 + l);
+		u32 cur_dp = readl(ovl + BG_OVL_DATAPATH_CON);
+
+		if ((cur_dp & want_dp) != want_dp) {
+			writel(cur_dp | want_dp, ovl + BG_OVL_DATAPATH_CON);
+			writel(0xff000000U, ovl + 0x028U);
+			writel(readl(ovl + 0x02cU) | BIT(l), ovl + 0x02cU);
+			writel(0x1U, ovl + 0x00cU);
+			pr_info_ratelimited("OVL0 L%u AFBC datapath restored (was %#x)\n",
+					    l, cur_dp);
+		}
+	}
 	writel((h_align << 16) | w_align, ovl + BG_OVL_L0_SRC_SIZE + l_off);
 	writel((dst_y << 16) | dst_x, ovl + BG_OVL_L0_OFFSET + l_off);
 	writel(BIT(20) | ((pitch_x8 >> 16) & 0xfU),
@@ -748,8 +783,8 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 	writel((old_pitch & 0xffff0000U) | (pitch_x8 & 0xffffU),
 	       ovl + BG_OVL_L0_PITCH + l_off);
 	writel(clip, ovl + BG_OVL_L0_CLIP + l_off);
-	writel((u32)buf_phys, ovl + BG_OVL_L0_HDR_ADDR + l_off);
 	writel(hdr_pitch, ovl + BG_OVL_L0_HDR_PITCH + l_off);
+	writel((u32)buf_phys, ovl + BG_OVL_L0_HDR_ADDR + l_off);
 	writel((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
 }
 
@@ -813,7 +848,7 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 		return false;
 
 	mutex_lock(&g_disp->lock);
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < BG_ZC_RING_SIZE; i++) {
 		if (g_disp->zc_buf[i] == dmabuf && g_disp->zc_iova[i]) {
 			iova = g_disp->zc_iova[i];
 			slot = i;
@@ -845,7 +880,11 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 		get_dma_buf(dmabuf);
 
 		mutex_lock(&g_disp->lock);
-		slot = g_disp->zc_idx & 3;
+		slot = g_disp->zc_idx & (BG_ZC_RING_SIZE - 1);
+		if (g_disp->zc_iova[slot] && g_disp->zc_iova[slot] == g_disp->last_iova) {
+			g_disp->zc_idx++;
+			slot = g_disp->zc_idx & (BG_ZC_RING_SIZE - 1);
+		}
 		g_disp->zc_idx++;
 		old_buf = g_disp->zc_buf[slot];
 		old_att = g_disp->zc_att[slot];
@@ -866,6 +905,7 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 
 	bg_ovl_program_fbdc((u64)iova, cfg, src_w, src_h, src_pitch_bytes);
 	wmb();
+	g_disp->last_iova = iova;
 
 	if (old_sgt)
 		dma_buf_unmap_attachment_unlocked(old_att, old_sgt, DMA_TO_DEVICE);
@@ -1298,7 +1338,7 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			mutex_lock(&g_disp->lock);
 			if (best_slot >= 0 && g_disp->slots[best_slot].used &&
 			    g_disp->slots[best_slot].idx == fc->input_cfg[best].next_buff_idx &&
-			    g_disp->slots[best_slot].fence && bg_screen_is_on() && g_disp->rdma_regs) {
+			    g_disp->slots[best_slot].fence && bg_screen_is_on()) {
 				rf = g_disp->slots[best_slot].fence;
 				g_disp->slots[best_slot].fence = NULL;
 			}
@@ -1308,7 +1348,7 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			g_disp->last_present_fence = NULL;
 			mutex_unlock(&g_disp->lock);
 
-			if (bg_screen_is_on() && g_disp->rdma_regs) {
+			if (bg_screen_is_on()) {
 				spin_lock_irqsave(&g_disp->fence_lock, flags);
 				if (pf) {
 					old_pf = g_disp->pending_present_fence;
