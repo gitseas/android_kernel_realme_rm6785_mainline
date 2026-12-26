@@ -114,6 +114,7 @@
 #define DSI_HSA_WC		0x50
 #define DSI_HBP_WC		0x54
 #define DSI_HFP_WC		0x58
+#define DSI_BLLP_WC		0x5c
 #define HFP_HS_VB_PS_WC		GENMASK(30, 16)
 #define HFP_HS_EN			BIT(31)
 
@@ -541,7 +542,7 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 
 	regval = FIELD_PREP(LANE_NUM, tmp_reg);
 
-	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+	if (dsi->cphy || (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS))
 		regval |= HSTX_CKLP_EN;
 
 	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
@@ -773,6 +774,7 @@ static void mtk_dsi_config_vdo_timing_cphy(struct mtk_dsi *dsi)
 	writel(hsa, dsi->regs + DSI_HSA_WC);
 	writel(hbp, dsi->regs + DSI_HBP_WC);
 	writel(hfp, dsi->regs + DSI_HFP_WC);
+	writel(ALIGN(lanes * 16, 4), dsi->regs + DSI_BLLP_WC);
 }
 
 static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
