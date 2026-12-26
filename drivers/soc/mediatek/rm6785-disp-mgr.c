@@ -24,6 +24,9 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -434,9 +437,13 @@ struct bg_disp_state {
 	u32 ovl_layer;
 	u32 ping_pong;
 	bool fbdc_active;
-	bool zc_mmu_enabled;
-	struct dma_buf *zc_cur;
-	struct dma_buf *zc_prev;
+	bool zc_init_done;
+	struct device *ovl_dev;
+	struct dma_buf *zc_buf[4];
+	struct dma_buf_attachment *zc_att[4];
+	struct sg_table *zc_sgt[4];
+	dma_addr_t zc_iova[4];
+	int zc_idx;
 	void __iomem *ovl_regs;
 	void __iomem *rdma_regs;
 	void __iomem *mmsys_regs;
@@ -533,7 +540,7 @@ static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts)
 		dma_fence_put(rf);
 }
 
-static irqreturn_t bg_rdma_vsync_isr(int irq, void *dev_id)
+static irqreturn_t __maybe_unused bg_rdma_vsync_isr(int irq, void *dev_id)
 {
 	struct bg_disp_state *d = dev_id;
 	u32 sta = readl(d->rdma_regs + 0x004U);
@@ -580,6 +587,7 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	return HRTIMER_RESTART;
 }
 
+void begonia_disp_set_screen(bool on);
 void begonia_disp_set_screen(bool on)
 {
 	struct bg_disp_state *d = g_disp;
@@ -677,10 +685,10 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 			writel(BIT(16), g_disp->mmsys_regs + 0x118U);
 		/* Ensure OVL background color behind cutout/notch is solid black */
 		writel(0xff000000U, ovl + 0x028U);
+		/* Keep OVL0 layer l active and OVL0 enabled (mediatek-drm owns pipeline). */
+		writel(readl(ovl + 0x02cU) | BIT(l), ovl + 0x02cU);
+		writel(0x1U, ovl + 0x00cU);
 		/* AFBC (Mali) must NOT set PVRIC bits in OVL_FBDC_CFG1! */
-		/* RGBA8888 (0x1304): ufmt_is_old_fmt()==0 => CLRFMT_MAN=0!
-		 * CFMT=2 (ARGB8888), AEN=1, ALPHA=0xff, BTSW=1 (bit24) for RGBA.
-		 */
 		con = (2U << 12) | BIT(8) | 0xffU;
 		if (bg_fmt_needs_rb_swap(cfg->src_fmt))
 			con |= BIT(24);
@@ -698,15 +706,13 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 		writel(readl(ovl + BG_OVL_DATAPATH_CON) | BIT(0) | BIT(24) | BIT(25) | BIT(26) |
 		       BIT(4 + l), ovl + BG_OVL_DATAPATH_CON);
 		g_disp->fbdc_active = true;
-		pr_info("OVL0 L%u HW AFBC enabled (hdr_off=%#x hdr_pitch=%u %ux%u pitch=%u v_pitch=%u dp=%#x cfg1=%#x)\n",
+		pr_info("OVL0 L%u HW AFBC enabled (hdr_off=%#x hdr_pitch=%u %ux%u pitch=%u v_pitch=%u dp=%#x src_con=%#x con=%#x cfg1=%#x)\n",
 			l, hdr_off, hdr_pitch, w_align, h_align, src_pitch_bytes, v_pitch,
-			readl(ovl + BG_OVL_DATAPATH_CON), readl(ovl + BG_OVL_FBDC_CFG1));
+			readl(ovl + BG_OVL_DATAPATH_CON), readl(ovl + 0x02cU),
+			readl(ovl + BG_OVL_L0_CON + l_off), readl(ovl + BG_OVL_FBDC_CFG1));
 		return;
 	}
 
-	/* Always refresh geometry/offset/pitch/clip so landscape/cutout frames
-	 * (e.g. 1080x2260 with dst_offset_y=80) never corrupt the notch strip.
-	 */
 	writel((h_align << 16) | w_align, ovl + BG_OVL_L0_SRC_SIZE + l_off);
 	writel((dst_y << 16) | dst_x, ovl + BG_OVL_L0_OFFSET + l_off);
 	writel(BIT(20) | ((pitch_x8 >> 16) & 0xfU),
@@ -719,23 +725,133 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 	writel((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
 }
 
-extern int bg_ion_get_disp_mva(struct dma_buf *dmabuf, u32 *mva_out);
-
-static void bg_disp_enable_ovl_mmu(void)
+static void bg_disp_init_zc(void)
 {
+	struct device_node *np;
+	struct platform_device *pdev;
 	void __iomem *l0;
 
-	/* Enable M4U MMU_EN (BIT 0) ONLY on DISP_OVL0_HDR (LARB0 p1) and
-	 * DISP_OVL0 (LARB0 p3) which we program at 0x14008000. Never touch
-	 * LARB1 p0/p2 (DISP_OVL0_2L) which still holds LK's physical PA!
-	 */
+	if (g_disp->zc_init_done)
+		return;
+	g_disp->zc_init_done = true;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6785-disp-ovl");
+	if (np) {
+		pdev = of_find_device_by_node(np);
+		of_node_put(np);
+		if (pdev)
+			g_disp->ovl_dev = &pdev->dev;
+	}
+	if (!g_disp->ovl_dev) {
+		pr_warn("ovl0 platform device not found; AFBC zero-copy disabled\n");
+		return;
+	}
+
+	g_disp->ovl_regs = ioremap(0x14008000UL, 0x1000);
+	g_disp->mmsys_regs = ioremap(0x14000000UL, 0x1000);
+	if (!g_disp->ovl_regs) {
+		pr_warn("failed to map OVL0 regs\n");
+		return;
+	}
+
 	l0 = ioremap(0x14017000UL, 0x1000);
 	if (l0) {
-		writel(readl(l0 + 0x380 + 1 * 4) | BIT(0), l0 + 0x380 + 1 * 4);
-		writel(readl(l0 + 0x380 + 3 * 4) | BIT(0), l0 + 0x380 + 3 * 4);
+		u32 p1 = readl(l0 + 0x380 + 1 * 4);
+		u32 p3 = readl(l0 + 0x380 + 3 * 4);
+
+		pr_info("ZC init: ovl_dev=%s larb0 p1(HDR)=%#x p3(OVL0)=%#x ovl_en=%#x src_con=%#x dp=%#x\n",
+			dev_name(g_disp->ovl_dev), p1, p3,
+			readl(g_disp->ovl_regs + 0x00cU),
+			readl(g_disp->ovl_regs + 0x02cU),
+			readl(g_disp->ovl_regs + BG_OVL_DATAPATH_CON));
 		iounmap(l0);
 	}
-	pr_info("ZERO-COPY M4U AFBC scanout enabled on OVL0 (LARB0 p1/p3)!\n");
+}
+
+static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
+				  const struct disp_input_config *cfg)
+{
+	struct dma_buf_attachment *att = NULL;
+	struct sg_table *sgt = NULL;
+	struct dma_buf *old_buf = NULL;
+	struct dma_buf_attachment *old_att = NULL;
+	struct sg_table *old_sgt = NULL;
+	dma_addr_t iova = 0;
+	u32 src_w, src_h, src_pitch_px, src_pitch_bytes;
+	int i, slot = -1;
+
+	bg_disp_init_zc();
+	if (!g_disp->ovl_dev || !g_disp->ovl_regs)
+		return false;
+
+	mutex_lock(&g_disp->lock);
+	for (i = 0; i < 4; i++) {
+		if (g_disp->zc_buf[i] == dmabuf && g_disp->zc_iova[i]) {
+			iova = g_disp->zc_iova[i];
+			slot = i;
+			break;
+		}
+	}
+	mutex_unlock(&g_disp->lock);
+
+	if (slot < 0) {
+		att = dma_buf_attach(dmabuf, g_disp->ovl_dev);
+		if (IS_ERR(att)) {
+			pr_warn_ratelimited("dma_buf_attach(ovl0) failed: %ld\n", PTR_ERR(att));
+			return false;
+		}
+		sgt = dma_buf_map_attachment_unlocked(att, DMA_TO_DEVICE);
+		if (IS_ERR(sgt)) {
+			pr_warn_ratelimited("dma_buf_map_attachment(ovl0) failed: %ld\n", PTR_ERR(sgt));
+			dma_buf_detach(dmabuf, att);
+			return false;
+		}
+		if (sgt->nents != 1) {
+			pr_warn_ratelimited("AFBC sg_table not contiguous in IOVA (nents=%u)\n",
+					    sgt->nents);
+			dma_buf_unmap_attachment_unlocked(att, sgt, DMA_TO_DEVICE);
+			dma_buf_detach(dmabuf, att);
+			return false;
+		}
+		iova = sg_dma_address(sgt->sgl);
+		get_dma_buf(dmabuf);
+
+		mutex_lock(&g_disp->lock);
+		slot = g_disp->zc_idx & 3;
+		g_disp->zc_idx++;
+		old_buf = g_disp->zc_buf[slot];
+		old_att = g_disp->zc_att[slot];
+		old_sgt = g_disp->zc_sgt[slot];
+		g_disp->zc_buf[slot] = dmabuf;
+		g_disp->zc_att[slot] = att;
+		g_disp->zc_sgt[slot] = sgt;
+		g_disp->zc_iova[slot] = iova;
+		mutex_unlock(&g_disp->lock);
+	}
+
+	src_w = min_t(u32, cfg->src_width ? cfg->src_width : BG_DISP_W, BG_DISP_W);
+	src_h = min_t(u32, cfg->src_height ? cfg->src_height : BG_DISP_H, BG_DISP_H);
+	src_pitch_px = cfg->src_pitch ? cfg->src_pitch : src_w;
+	src_pitch_bytes = src_pitch_px < 2048 ? src_pitch_px * 4U : src_pitch_px;
+	if (src_pitch_bytes < src_w * 4U)
+		src_pitch_bytes = src_w * 4U;
+
+	bg_ovl_program_fbdc((u64)iova, cfg, src_w, src_h, src_pitch_bytes);
+	wmb();
+
+	if (old_sgt)
+		dma_buf_unmap_attachment_unlocked(old_att, old_sgt, DMA_TO_DEVICE);
+	if (old_att)
+		dma_buf_detach(old_buf, old_att);
+	if (old_buf)
+		dma_buf_put(old_buf);
+
+	g_disp->frame_count++;
+	if (g_disp->frame_count == 1 || g_disp->frame_count == 5 ||
+	    (g_disp->frame_count % 300) == 0)
+		pr_info("presented ZERO-COPY IOMMU AFBC frame #%llu iova=%pad fmt=%#x %ux%u pitch=%u\n",
+			g_disp->frame_count, &iova, cfg->src_fmt, src_w, src_h, src_pitch_bytes);
+	return true;
 }
 
 static void bg_blit_to_scanout(struct dma_buf *dmabuf,
@@ -753,7 +869,9 @@ static void bg_blit_to_scanout(struct dma_buf *dmabuf,
 		return;
 
 	if (cfg->compress) {
-		pr_info_ratelimited("compressed AFBC frame fmt=%#x %ux%u size=%zu (skipped in fb0 bridge)\n",
+		if (bg_present_afbc_iommu(dmabuf, cfg))
+			return;
+		pr_info_ratelimited("compressed AFBC frame fmt=%#x %ux%u size=%zu (IOMMU fallback skipped)\n",
 				    cfg->src_fmt, cfg->src_width, cfg->src_height,
 				    dmabuf->size);
 		return;
@@ -763,7 +881,7 @@ static void bg_blit_to_scanout(struct dma_buf *dmabuf,
 	if (IS_ERR_OR_NULL(info))
 		return;
 
-	dst_base = info->screen_buffer ? info->screen_buffer :
+	dst_base = info->screen_buffer ? (u8 *)info->screen_buffer :
 		   (u8 __force *)info->screen_base;
 	dst_pitch_bytes = info->fix.line_length;
 	dst_h = info->var.yres ? info->var.yres : BG_DISP_H;
@@ -984,6 +1102,7 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 						return -EFAULT;
 					lc.ovl_id = 0;
 					lc.ext_sel_layer = -1;
+					lc.layer_caps |= 0x20U; /* NO_FBDC: request linear for fb0 bridge */
 					if (copy_to_user(&ucfg[i], &lc, sizeof(lc)))
 						return -EFAULT;
 				}

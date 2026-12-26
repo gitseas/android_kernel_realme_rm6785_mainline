@@ -229,6 +229,11 @@ struct port_mva_info_t {
 	unsigned int iova_end;
 	unsigned int mva;
 };
+int m4u_alloc_mva_sg(struct port_mva_info_t *port_info,
+		     struct sg_table *sg_table);
+int m4u_dealloc_mva_sg(int eModuleID, struct sg_table *sg_table,
+		       const unsigned int buf_size,
+		       const unsigned int MVA);
 int __weak m4u_alloc_mva_sg(struct port_mva_info_t *port_info,
 			    struct sg_table *sg_table)
 {
