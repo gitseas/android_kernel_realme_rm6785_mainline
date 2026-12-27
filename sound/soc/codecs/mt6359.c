@@ -2965,6 +2965,8 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] = DL_GAIN_0DB;
 	priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] = DL_GAIN_0DB;
 	priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL] = DL_GAIN_0DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL] = DL_GAIN_N_1DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR] = DL_GAIN_N_1DB;
 
 	return mt6359_codec_init_reg(cmpnt);
 }

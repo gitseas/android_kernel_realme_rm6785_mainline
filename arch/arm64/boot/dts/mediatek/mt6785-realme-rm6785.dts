@@ -676,6 +676,15 @@
 	/* 20682 GPIO_FDD_BAND_SUPPORT_DETECT_1..4 and SIM1/2 hot plug */
 	mediatek,modem-inputs = <87 88 74 73 140 141>;
 
+	i2c6_pins: i2c6-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO45__FUNC_SCL6>,
+				 <PINMUX_GPIO46__FUNC_SDA6>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
 	i2c5_pins: i2c5-pins {
 		pins-bus {
 			pinmux = <PINMUX_GPIO28__FUNC_SCL5>,
@@ -896,6 +905,29 @@
 		compatible = "mediatek,mt6785-mt6359-sound";
 		model = "mt6785-mt6359";
 		mediatek,platform = <&afe>;
+		aux-devs = <&spk_amp_58>, <&spk_amp_59>;
+	};
+};
+
+&rm6785_i2c6 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6_pins>;
+
+	spk_amp_58: amplifier@58 {
+		compatible = "awinic,aw87xxx";
+		reg = <0x58>;
+		reset-gpios = <&pio 24 GPIO_ACTIVE_LOW>;
+		awinic,pa-channel = <0>;
+		sound-name-prefix = "Spk";
+	};
+
+	spk_amp_59: amplifier@59 {
+		compatible = "awinic,aw87xxx";
+		reg = <0x59>;
+		awinic,pa-channel = <0>;
+		sound-name-prefix = "Spk2";
 	};
 };
 

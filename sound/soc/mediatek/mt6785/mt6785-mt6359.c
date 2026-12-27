@@ -57,13 +57,83 @@
  */
 
 /* front ends: the memory interfaces userspace opens */
-SND_SOC_DAILINK_DEFS(playback,
+SND_SOC_DAILINK_DEFS(playback_1,
 		     DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-SND_SOC_DAILINK_DEFS(capture,
+SND_SOC_DAILINK_DEFS(playback_12,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL12")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_2,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL2")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_3,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL3")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_4,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL4")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_5,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL5")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_6,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL6")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(playback_8,
+		     DAILINK_COMP_ARRAY(COMP_CPU("DL8")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_1,
 		     DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_2,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL2")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_3,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL3")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_4,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL4")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_6,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL6")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_7,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL7")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_8,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL8")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture_mono_1,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL_MONO_1")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
@@ -89,6 +159,12 @@ SND_SOC_DAILINK_DEFS(primary_codec,
 		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
 		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
 						   "mt6359-snd-codec-aif1")),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(primary_codec_ch34,
+		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA_CH34")),
+		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
+						   "mt6359-snd-codec-aif2")),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 /*
@@ -134,26 +210,21 @@ static struct snd_soc_component *mt6785_mt6359_accdet;
  */
 static const struct snd_soc_dapm_widget mt6785_mt6359_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
+	SND_SOC_DAPM_SPK("Ext_Speaker_Amp", NULL),
+};
+
+static const struct snd_kcontrol_new mt6785_mt6359_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Ext_Speaker_Amp"),
 };
 
 static const struct snd_soc_dapm_route mt6785_mt6359_routes[] = {
-	/*
-	 * The DPCM link between each front end and the codec back end, stated explicitly.
-	 * soc-pcm's dpcm_add_paths() connects a front end to a back end only when the back
-	 * end's DAI widget shows up in the front end's connected-widget list
-	 * (sound/soc/soc-pcm.c:1685-1730, dpcm_get_be() at :1610-1640), and on this card the
-	 * two live in the same component (the MTK AFE), so the walk had no route to follow
-	 * from the front end's UL1 widget to the back end's "ADDA Capture": a capture ran on
-	 * UL1 alone, the codec's capture side never powered (audio21: 0x238e 0, 0x23e8
-	 * 0x3000, ADC and mic bias 0), and the AFE's own generator was the only thing the
-	 * memif could have carried. These two routes are that link.
-	 */
 	{ "UL1", NULL, "ADDA Capture" },
 	{ "DL1", NULL, "ADDA Playback" },
 
 	/* the codec's analog outputs feed the two side paths */
 	{ "Headphone Jack", NULL, "Headphone L" },
 	{ "Headphone Jack", NULL, "Headphone R" },
+	{ "Ext_Speaker_Amp", NULL, "LINEOUT L" },
 };
 
 static int mt6785_mt6359_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
@@ -401,22 +472,134 @@ static const struct snd_soc_ops mt6785_speaker_ops = {
 };
 
 static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
-	/* front ends */
+	/* front ends (vendor stream names for unmodified audio.primary.mt6785.so) */
 	{
-		.name = "MT6785_DL1",
-		.stream_name = "Playback",
+		.name = "Playback_1",
+		.stream_name = "Playback_1",
 		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
-		SND_SOC_DAILINK_REG(playback),
+		SND_SOC_DAILINK_REG(playback_1),
 	},
 	{
-		.name = "MT6785_UL1",
-		.stream_name = "Capture",
+		.name = "Playback_12",
+		.stream_name = "Playback_12",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_12),
+	},
+	{
+		.name = "Playback_2",
+		.stream_name = "Playback_2",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_2),
+	},
+	{
+		.name = "Playback_3",
+		.stream_name = "Playback_3",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_3),
+	},
+	{
+		.name = "Playback_4",
+		.stream_name = "Playback_4",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_4),
+	},
+	{
+		.name = "Playback_5",
+		.stream_name = "Playback_5",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_5),
+	},
+	{
+		.name = "Playback_6",
+		.stream_name = "Playback_6",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_6),
+	},
+	{
+		.name = "Playback_8",
+		.stream_name = "Playback_8",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback_8),
+	},
+	{
+		.name = "Capture_1",
+		.stream_name = "Capture_1",
 		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.capture_only = 1,
-		SND_SOC_DAILINK_REG(capture),
+		SND_SOC_DAILINK_REG(capture_1),
+	},
+	{
+		.name = "Capture_2",
+		.stream_name = "Capture_2",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_2),
+	},
+	{
+		.name = "Capture_3",
+		.stream_name = "Capture_3",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_3),
+	},
+	{
+		.name = "Capture_4",
+		.stream_name = "Capture_4",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_4),
+	},
+	{
+		.name = "Capture_6",
+		.stream_name = "Capture_6",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_6),
+	},
+	{
+		.name = "Capture_7",
+		.stream_name = "Capture_7",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_7),
+	},
+	{
+		.name = "Capture_8",
+		.stream_name = "Capture_8",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_8),
+	},
+	{
+		.name = "Capture_Mono_1",
+		.stream_name = "Capture_Mono_1",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_mono_1),
 	},
 	/*
 	 * The voice call's front ends: the hostless speech path (powered for the
@@ -447,6 +630,12 @@ static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 		SND_SOC_DAILINK_REG(primary_codec),
 	},
 	{
+		.name = "Primary Codec CH34",
+		.no_pcm = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(primary_codec_ch34),
+	},
+	{
 		.name = "Modem PCM 2",
 		.no_pcm = 1,
 		.ignore_suspend = 1,
@@ -470,6 +659,8 @@ static struct snd_soc_card mt6785_mt6359_card = {
 	.owner = THIS_MODULE,
 	.dai_link = mt6785_mt6359_dai_links,
 	.num_links = ARRAY_SIZE(mt6785_mt6359_dai_links),
+	.controls = mt6785_mt6359_controls,
+	.num_controls = ARRAY_SIZE(mt6785_mt6359_controls),
 	.dapm_widgets = mt6785_mt6359_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(mt6785_mt6359_widgets),
 	.dapm_routes = mt6785_mt6359_routes,
@@ -486,6 +677,8 @@ static struct snd_soc_card mt6785_mt6359_card = {
  */
 static struct snd_soc_aux_dev mt6785_mt6359_aux_devs[2];
 static struct snd_soc_dai_link_component mt6785_mt6359_aux_dlc[2];
+static struct snd_soc_dapm_route mt6785_mt6359_aux_routes[2];
+static char mt6785_mt6359_aux_sinks[2][32];
 
 static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 {
@@ -556,12 +749,52 @@ static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 
 	ret = of_count_phandle_with_args(dev->of_node, "aux-devs", NULL);
 	if (ret > 0 && ret <= ARRAY_SIZE(mt6785_mt6359_aux_devs)) {
-		card->aux_dev = mt6785_mt6359_aux_devs;
-		card->num_aux_devs = ret;
+		int found = 0;
+
 		for (i = 0; i < ret; i++) {
-			mt6785_mt6359_aux_dlc[i].of_node =
+			struct device_node *np =
 				of_parse_phandle(dev->of_node, "aux-devs", i);
-			mt6785_mt6359_aux_devs[i].dlc = mt6785_mt6359_aux_dlc[i];
+			struct i2c_client *client;
+			const char *prefix = NULL;
+			bool ready;
+
+			if (!np)
+				continue;
+			client = of_find_i2c_device_by_node(np);
+			ready = client && snd_soc_lookup_component(&client->dev, NULL);
+			if (client)
+				put_device(&client->dev);
+			if (!ready) {
+				of_node_put(np);
+				continue;
+			}
+			mt6785_mt6359_aux_dlc[found].of_node = np;
+			mt6785_mt6359_aux_devs[found].dlc =
+				mt6785_mt6359_aux_dlc[found];
+			if (!of_property_read_string(np, "sound-name-prefix",
+						     &prefix) && prefix)
+				snprintf(mt6785_mt6359_aux_sinks[found],
+					 sizeof(mt6785_mt6359_aux_sinks[found]),
+					 "%s Amp", prefix);
+			else
+				strscpy(mt6785_mt6359_aux_sinks[found], "Amp",
+					sizeof(mt6785_mt6359_aux_sinks[found]));
+			mt6785_mt6359_aux_routes[found].sink =
+				mt6785_mt6359_aux_sinks[found];
+			mt6785_mt6359_aux_routes[found].source = "LINEOUT L";
+			found++;
+		}
+		if (!found && driver_deferred_probe_check_state(dev) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put;
+		}
+		if (found) {
+			card->aux_dev = mt6785_mt6359_aux_devs;
+			card->num_aux_devs = found;
+			card->of_dapm_routes = mt6785_mt6359_aux_routes;
+			card->num_of_dapm_routes = found;
+			dev_info(dev, "attached %d auxiliary amplifier(s)\n",
+				 found);
 		}
 	}
 

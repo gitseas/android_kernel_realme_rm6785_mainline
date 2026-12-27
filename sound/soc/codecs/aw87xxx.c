@@ -88,7 +88,52 @@ struct aw87xxx {
 	u8 chipid;
 	u32 channel;
 	enum aw87xxx_mode mode;
+	bool fw_denied;
 	struct mutex lock; /* serialises register and reset access */
+};
+
+/*
+ * Default Class-D speaker register sequences from the vendor GPLv2 drivers
+ * (aw87359_audio.h / aw87339_audio.h), used when userspace firmware files
+ * cannot be loaded (for example when /odm/firmware is labeled vendor_file
+ * under enforcing SELinux).
+ */
+static const u8 aw87359_dspk_default[] = {
+	0x70, 0x80,
+	0x01, 0x00,
+	0x01, 0x00,
+	0x02, 0x0c,
+	0x03, 0x08,
+	0x04, 0x05,
+	0x05, 0x10,
+	0x06, 0x07,
+	0x07, 0x4e,
+	0x08, 0x06,
+	0x09, 0x08,
+	0x0a, 0x4a,
+	0x61, 0xbb,
+	0x62, 0x80,
+	0x63, 0x29,
+	0x64, 0x58,
+	0x65, 0xcd,
+	0x66, 0x3c,
+	0x67, 0x2f,
+	0x68, 0x07,
+	0x69, 0xdb,
+	0x01, 0x0d,
+};
+
+static const u8 aw87339_kspk_default[] = {
+	0x01, 0x0e,
+	0x02, 0xa3,
+	0x03, 0x06,
+	0x04, 0x05,
+	0x05, 0x10,
+	0x06, 0x07,
+	0x07, 0x52,
+	0x08, 0x06,
+	0x09, 0x08,
+	0x0a, 0x96,
 };
 
 static const char *aw87xxx_part_name(u8 chipid)
@@ -179,8 +224,56 @@ static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
 	snprintf(name, sizeof(name), "aw87xxx_pid_%02x_%s_%u.bin", priv->chipid,
 		 aw87xxx_mode_name[mode], priv->channel);
 
-	ret = request_firmware(&fw, name, priv->dev);
+	if (priv->fw_denied) {
+		ret = -EACCES;
+	} else {
+		ret = request_firmware(&fw, name, priv->dev);
+		if (ret == -EACCES)
+			priv->fw_denied = true;
+	}
+	if (ret && !priv->fw_denied && mode == AW87XXX_MODE_MUSIC) {
+		const char *fallback = NULL;
+
+		if (priv->chipid == AW87XXX_CHIPID_39)
+			fallback = "aw87339/aw87339_kspk.bin";
+		else if (priv->chipid == AW87XXX_CHIPID_59)
+			fallback = "aw87359/aw87359_dspk.bin";
+		if (fallback) {
+			strscpy(name, fallback, sizeof(name));
+			ret = request_firmware(&fw, name, priv->dev);
+			if (ret == -EACCES)
+				priv->fw_denied = true;
+		}
+	}
 	if (ret) {
+		if (mode == AW87XXX_MODE_OFF) {
+			ret = i2c_smbus_write_byte_data(priv->client, 0x01, 0x00);
+			if (!ret)
+				priv->mode = mode;
+			return ret;
+		}
+		if (mode == AW87XXX_MODE_MUSIC) {
+			const u8 *def = NULL;
+			unsigned int def_pairs = 0;
+
+			if (priv->chipid == AW87XXX_CHIPID_59) {
+				def = aw87359_dspk_default;
+				def_pairs = sizeof(aw87359_dspk_default) / 2;
+			} else if (priv->chipid == AW87XXX_CHIPID_39) {
+				def = aw87339_kspk_default;
+				def_pairs = sizeof(aw87339_kspk_default) / 2;
+			}
+			if (def) {
+				ret = aw87xxx_write_pairs(priv, "builtin",
+							  def, def_pairs);
+				if (!ret) {
+					priv->mode = mode;
+					dev_info(priv->dev,
+						 "programmed built-in speaker profile\n");
+				}
+				return ret;
+			}
+		}
 		/* A board without the profile files simply keeps the defaults. */
 		dev_warn(priv->dev, "no profile %s: %d\n", name, ret);
 		return ret;
