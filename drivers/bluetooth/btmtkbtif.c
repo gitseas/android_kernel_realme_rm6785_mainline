@@ -18,14 +18,19 @@
 
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
+#include <linux/fs.h>
 #include <linux/kthread.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/skbuff.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/uio.h>
 #include <linux/wait.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -43,6 +48,14 @@
 
 /* One H4 packet per STP frame, so this only has to hold one packet. */
 #define BTMTKBTIF_RX_SIZE	HCI_MAX_FRAME_SIZE
+
+#define STPBT_BUFFER_SIZE	2048
+#define COMBO_IOC_MAGIC		0xb0
+#define COMBO_IOCTL_FW_ASSERT	_IOW(COMBO_IOC_MAGIC, 0, int)
+#define COMBO_IOCTL_BT_SET_PSM	_IOW(COMBO_IOC_MAGIC, 1, bool)
+#define COMBO_IOCTL_BT_IC_HW_VER _IOR(COMBO_IOC_MAGIC, 2, void *)
+#define COMBO_IOCTL_BT_IC_FW_VER _IOR(COMBO_IOC_MAGIC, 3, void *)
+#define COMBO_IOCTL_BT_HOST_DEBUG _IOW(COMBO_IOC_MAGIC, 4, void *)
 
 /*
  * Workaround 1 - the LE event mask.
@@ -80,10 +93,24 @@ struct btmtkbtif_data {
 
 	bool bt_on;
 
+	/* Android vendor HAL char device (/dev/stpbt). */
+	struct miscdevice stpbt_misc;
+	bool stpbt_registered;
+	bool stpbt_open;
+	struct mutex stpbt_state_lock;
+	struct mutex stpbt_rd_lock;
+	u8 *stpbt_rx_buf;
+	u8 *stpbt_tx_buf;
+
 	/* Raw byte tracing, bounded so a healthy link does not flood the log. */
 	unsigned int traced_tx;
 	unsigned int traced_rx;
 };
+
+static bool btmtkbtif_use_stpbt = true;
+module_param_named(use_stpbt, btmtkbtif_use_stpbt, bool, 0444);
+MODULE_PARM_DESC(use_stpbt,
+		 "Expose /dev/stpbt for Android BT HAL instead of BlueZ hci0");
 
 static unsigned int btmtkbtif_le_mask_or = BTMTKBTIF_LE_MASK_OR;
 module_param_named(le_mask_or, btmtkbtif_le_mask_or, uint, 0644);
@@ -319,10 +346,8 @@ static void btmtkbtif_rx_cb(void)
 {
 	struct btmtkbtif_data *btdev = READ_ONCE(btmtkbtif_active);
 
-	if (btdev) {
-		bt_dev_dbg(btdev->hdev, "RXTRACE cb: stp event -> wake kthread");
+	if (btdev)
 		wake_up_interruptible(&btdev->rx_wait);
-	}
 }
 
 /*
@@ -391,6 +416,9 @@ static int btmtkbtif_open(struct hci_dev *hdev)
 	struct btmtkbtif_data *btdev = hci_get_drvdata(hdev);
 	u8 addr[ETH_ALEN];
 	int err;
+
+	if (btdev->stpbt_open)
+		return -EBUSY;
 
 	/*
 	 * FUNC_CTRL(BT on) returns MTK_WCN_BOOL, not an errno: TRUE (1) is
@@ -493,10 +521,236 @@ static int btmtkbtif_send(struct hci_dev *hdev, struct sk_buff *skb)
 	return btmtkbtif_send_frame(hdev, skb);
 }
 
+static int stpbt_open(struct inode *inode, struct file *filp)
+{
+	struct btmtkbtif_data *btdev = READ_ONCE(btmtkbtif_active);
+	int ret = 0;
+
+	if (!btdev)
+		return -ENODEV;
+
+	mutex_lock(&btdev->stpbt_state_lock);
+	if (btdev->bt_on || btdev->stpbt_open) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT) != MTK_WCN_BOOL_TRUE) {
+		dev_err(btdev->dev, "stpbt: FUNC_CTRL(BT on) failed\n");
+		ret = -EIO;
+		goto out;
+	}
+	if (mtk_wcn_stp_is_ready() != MTK_WCN_BOOL_TRUE) {
+		dev_err(btdev->dev, "stpbt: STP not ready after BT on\n");
+		mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
+		ret = -EIO;
+		goto out;
+	}
+	mtk_wcn_stp_set_bluez(0);
+	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, btmtkbtif_rx_cb);
+	btdev->stpbt_open = true;
+	filp->private_data = btdev;
+	dev_info(btdev->dev, "stpbt: opened\n");
+out:
+	mutex_unlock(&btdev->stpbt_state_lock);
+	return ret;
+}
+
+static int stpbt_release(struct inode *inode, struct file *filp)
+{
+	struct btmtkbtif_data *btdev = filp->private_data;
+
+	if (!btdev)
+		return 0;
+
+	mutex_lock(&btdev->stpbt_state_lock);
+	if (btdev->stpbt_open) {
+		btdev->stpbt_open = false;
+		mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
+		wake_up_interruptible(&btdev->rx_wait);
+		mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
+		dev_info(btdev->dev, "stpbt: closed\n");
+	}
+	mutex_unlock(&btdev->stpbt_state_lock);
+	return 0;
+}
+
+static ssize_t stpbt_read(struct file *filp, char __user *buf, size_t count,
+			  loff_t *f_pos)
+{
+	struct btmtkbtif_data *btdev = filp->private_data;
+	int ret;
+
+	if (!btdev || !btdev->stpbt_open)
+		return -ENODEV;
+	if (count > STPBT_BUFFER_SIZE)
+		count = STPBT_BUFFER_SIZE;
+	if (!count)
+		return 0;
+
+	if (mutex_lock_interruptible(&btdev->stpbt_rd_lock))
+		return -ERESTARTSYS;
+
+	for (;;) {
+		if (!btdev->stpbt_open) {
+			ret = -ENODEV;
+			break;
+		}
+		ret = mtk_wcn_stp_receive_data(btdev->stpbt_rx_buf, count,
+					       BT_TASK_INDX);
+		if (ret < 0)
+			break;
+		if (ret > 0) {
+			if (copy_to_user(buf, btdev->stpbt_rx_buf, ret))
+				ret = -EFAULT;
+			break;
+		}
+		if (filp->f_flags & O_NONBLOCK) {
+			ret = -EAGAIN;
+			break;
+		}
+		if (wait_event_interruptible(btdev->rx_wait,
+					     !btdev->stpbt_open ||
+					     !mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX))) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+	}
+
+	mutex_unlock(&btdev->stpbt_rd_lock);
+	return ret;
+}
+
+static ssize_t stpbt_write(struct file *filp, const char __user *buf,
+			   size_t count, loff_t *f_pos)
+{
+	struct btmtkbtif_data *btdev = filp->private_data;
+	int ret;
+
+	if (!btdev || !btdev->stpbt_open)
+		return -ENODEV;
+	if (!count)
+		return 0;
+	if (count > STPBT_BUFFER_SIZE)
+		return -EINVAL;
+
+	if (mutex_lock_interruptible(&btdev->tx_mutex))
+		return -ERESTARTSYS;
+
+	if (copy_from_user(btdev->stpbt_tx_buf, buf, count)) {
+		ret = -EFAULT;
+	} else {
+		ret = mtk_wcn_stp_send_data(btdev->stpbt_tx_buf, count,
+					    BT_TASK_INDX);
+		if (ret == 0)
+			ret = -EAGAIN;
+	}
+
+	mutex_unlock(&btdev->tx_mutex);
+	return ret;
+}
+
+static ssize_t stpbt_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct btmtkbtif_data *btdev = iocb->ki_filp->private_data;
+	size_t count = iov_iter_count(from);
+	int ret;
+
+	if (!btdev || !btdev->stpbt_open)
+		return -ENODEV;
+	if (!count)
+		return 0;
+	if (count > STPBT_BUFFER_SIZE)
+		return -EINVAL;
+
+	if (mutex_lock_interruptible(&btdev->tx_mutex))
+		return -ERESTARTSYS;
+
+	if (copy_from_iter(btdev->stpbt_tx_buf, count, from) != count) {
+		ret = -EFAULT;
+	} else {
+		ret = mtk_wcn_stp_send_data(btdev->stpbt_tx_buf, count,
+					    BT_TASK_INDX);
+		if (ret == 0)
+			ret = -EAGAIN;
+	}
+
+	mutex_unlock(&btdev->tx_mutex);
+	return ret;
+}
+
+static __poll_t stpbt_poll(struct file *filp, poll_table *wait)
+{
+	struct btmtkbtif_data *btdev = filp->private_data;
+	__poll_t mask = 0;
+
+	if (!btdev)
+		return EPOLLERR;
+
+	poll_wait(filp, &btdev->rx_wait, wait);
+	if (!mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (btdev->stpbt_open)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
+static long stpbt_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	u32 ver;
+
+	switch (cmd) {
+	case COMBO_IOCTL_FW_ASSERT:
+		return mtk_wcn_wmt_assert(WMTDRV_TYPE_BT, arg & 0xffff) ==
+		       MTK_WCN_BOOL_TRUE ? 0 : -EBUSY;
+	case COMBO_IOCTL_BT_SET_PSM:
+		return mtk_wcn_wmt_psm_ctrl((MTK_WCN_BOOL)arg);
+	case COMBO_IOCTL_BT_IC_HW_VER:
+		ver = mtk_wcn_wmt_ic_info_get(WMTCHIN_HWVER);
+		return copy_to_user((u32 __user *)arg, &ver, sizeof(ver)) ?
+		       -EFAULT : 0;
+	case COMBO_IOCTL_BT_IC_FW_VER:
+		ver = mtk_wcn_wmt_ic_info_get(WMTCHIN_FWVER);
+		return copy_to_user((u32 __user *)arg, &ver, sizeof(ver)) ?
+		       -EFAULT : 0;
+	case COMBO_IOCTL_BT_HOST_DEBUG:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static const struct file_operations stpbt_fops = {
+	.owner		= THIS_MODULE,
+	.open		= stpbt_open,
+	.release	= stpbt_release,
+	.read		= stpbt_read,
+	.write		= stpbt_write,
+	.write_iter	= stpbt_write_iter,
+	.poll		= stpbt_poll,
+	.unlocked_ioctl	= stpbt_ioctl,
+	.compat_ioctl	= stpbt_ioctl,
+};
+
 static int btmtkbtif_register_hci(struct btmtkbtif_data *btdev)
 {
 	struct hci_dev *hdev;
 	int err;
+
+	if (btmtkbtif_use_stpbt) {
+		WRITE_ONCE(btmtkbtif_active, btdev);
+		btdev->stpbt_misc.minor = MISC_DYNAMIC_MINOR;
+		btdev->stpbt_misc.name = "stpbt";
+		btdev->stpbt_misc.fops = &stpbt_fops;
+		err = misc_register(&btdev->stpbt_misc);
+		if (err) {
+			WRITE_ONCE(btmtkbtif_active, NULL);
+			dev_err(btdev->dev, "failed to register /dev/stpbt (%d)\n", err);
+			return err;
+		}
+		btdev->stpbt_registered = true;
+		dev_info(btdev->dev, "Bluetooth over BTIF ready as /dev/stpbt\n");
+		return 0;
+	}
 
 	hdev = hci_alloc_dev();
 	if (!hdev)
@@ -529,6 +783,16 @@ static int btmtkbtif_register_hci(struct btmtkbtif_data *btdev)
 		return err;
 	}
 
+	if (!btdev->stpbt_registered) {
+		btdev->stpbt_misc.minor = MISC_DYNAMIC_MINOR;
+		btdev->stpbt_misc.name = "stpbt";
+		btdev->stpbt_misc.fops = &stpbt_fops;
+		if (!misc_register(&btdev->stpbt_misc))
+			btdev->stpbt_registered = true;
+		else
+			dev_warn(btdev->dev, "failed to register /dev/stpbt\n");
+	}
+
 	dev_info(btdev->dev, "Bluetooth over BTIF ready as %s\n", hdev->name);
 
 	return 0;
@@ -538,8 +802,14 @@ static void btmtkbtif_unregister_hci(struct btmtkbtif_data *btdev)
 {
 	struct hci_dev *hdev = btdev->hdev;
 
-	if (!hdev)
+	if (btdev->stpbt_registered) {
+		misc_deregister(&btdev->stpbt_misc);
+		btdev->stpbt_registered = false;
+	}
+	if (!hdev) {
+		WRITE_ONCE(btmtkbtif_active, NULL);
 		return;
+	}
 	hci_unregister_dev(hdev);
 	WRITE_ONCE(btmtkbtif_active, NULL);
 	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
@@ -553,7 +823,7 @@ static int btmtkbtif_wmt_notify(struct notifier_block *nb, unsigned long ready, 
 
 	if (!ready)
 		btmtkbtif_unregister_hci(btdev);
-	else if (!btdev->hdev)
+	else if (!btdev->hdev && !btdev->stpbt_registered)
 		return notifier_from_errno(btmtkbtif_register_hci(btdev));
 	return NOTIFY_OK;
 }
@@ -568,7 +838,13 @@ static int btmtkbtif_probe(struct platform_device *pdev)
 	btdev->rx_buf = devm_kzalloc(&pdev->dev, BTMTKBTIF_RX_SIZE, GFP_KERNEL);
 	if (!btdev->rx_buf)
 		return -ENOMEM;
+	btdev->stpbt_rx_buf = devm_kzalloc(&pdev->dev, STPBT_BUFFER_SIZE, GFP_KERNEL);
+	btdev->stpbt_tx_buf = devm_kzalloc(&pdev->dev, STPBT_BUFFER_SIZE, GFP_KERNEL);
+	if (!btdev->stpbt_rx_buf || !btdev->stpbt_tx_buf)
+		return -ENOMEM;
 	mutex_init(&btdev->tx_mutex);
+	mutex_init(&btdev->stpbt_state_lock);
+	mutex_init(&btdev->stpbt_rd_lock);
 	init_waitqueue_head(&btdev->rx_wait);
 	btdev->dev = &pdev->dev;
 	btdev->wmt_nb.notifier_call = btmtkbtif_wmt_notify;

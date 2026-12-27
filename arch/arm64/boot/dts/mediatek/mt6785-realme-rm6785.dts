@@ -106,12 +106,25 @@
 		ranges;
 
 		/*
-		 * Intentionally empty for Phase 1: MT6785 LK halts in
-		 * `reserved_memory_conflict_check fatal error keep while (1)`
-		 * if a static node overlaps its own mblock reservations
-		 * (e.g. mblock-12-pstore at 0x4d010000 or mblock-14-framebuffer
-		 * at 0x79d20000). ramoops receives its region via cmdline.
+		 * Intentionally no static nodes overlapping LK mblock reservations
+		 * (e.g. pstore at 0x4d010000 or framebuffer at 0x79d20000).
+		 * Use dynamic alloc-ranges for connectivity pools.
 		 */
+		consys_reserved: consys-reserve-memory {
+			compatible = "mediatek,consys-reserve-memory";
+			no-map;
+			size = <0 0x400000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
+
+		wifi_mem: wifi-reserve-memory {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0 0x300000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
 	};
 
 	/*
@@ -669,6 +682,31 @@
 			input-enable;
 		};
 	};
+
+	consys_default: consys-default-pins {
+	};
+
+	gpslna_0: gpslna-0-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO155__FUNC_GPIO155>;
+			bias-disable;
+			output-low;
+		};
+	};
+
+	gpslna_1: gpslna-1-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO155__FUNC_GPIO155>;
+			output-high;
+		};
+	};
+
+	gpslna_2: gpslna-2-pins {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO155__FUNC_GPIO155>;
+			output-low;
+		};
+	};
 };
 
 /* ---------------------------------------------------------------- audio */
@@ -797,6 +835,104 @@
 		compatible = "mediatek,mt6785-mt6359-sound";
 		model = "mt6785-mt6359";
 		mediatek,platform = <&afe>;
+	};
+};
+
+/* ----------------------------------------------------- connectivity */
+
+&mt6359_vcn33_1_ldo_reg {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&mt6359_vcn33_2_ldo_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&{/soc} {
+	consys@18002000 {
+		compatible = "mediatek,mt6785-consys";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		reg = <0 0x18002000 0 0x1000>,
+		      <0 0x10007000 0 0x0100>,
+		      <0 0x10001000 0 0x1000>,
+		      <0 0x10006000 0 0x1000>,
+		      <0 0x18007000 0 0x1000>,
+		      <0 0x180b1000 0 0x1000>,
+		      <0 0x180a3000 0 0x1000>,
+		      <0 0x180a5000 0 0x0800>,
+		      <0 0x180c1000 0 0x1000>,
+		      <0 0x18004000 0 0x1000>,
+		      <0 0x1024c000 0 0x0040>,
+		      <0 0x10003000 0 0x1000>;
+
+		interrupts = <GIC_SPI 321 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 78  IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 323 IRQ_TYPE_EDGE_RISING>;
+
+		clocks = <&infracfg CLK_INFRA_CCIF4_AP>;
+		clock-names = "ccif";
+
+		power-domains = <&spm MT6785_POWER_DOMAIN_CONN>;
+		memory-region = <&consys_reserved>;
+		pmic = <&pmic>;
+
+		vcn18-supply = <&mt6359_vcn18_ldo_reg>;
+		vcn33_1_wifi-supply = <&mt6359_vcn33_1_ldo_reg>;
+		vcn33_2_wifi-supply = <&mt6359_vcn33_2_ldo_reg>;
+
+		pinctrl-names = "default", "gps_lna_state_init",
+				"gps_lna_state_oh", "gps_lna_state_ol";
+		pinctrl-0 = <&consys_default>;
+		pinctrl-1 = <&gpslna_0>;
+		pinctrl-2 = <&gpslna_1>;
+		pinctrl-3 = <&gpslna_2>;
+
+		status = "okay";
+	};
+
+	wifi@18000000 {
+		compatible = "mediatek,wifi";
+		reg = <0 0x18000000 0 0x100000>;
+		interrupts = <GIC_SPI 322 IRQ_TYPE_LEVEL_LOW>;
+		memory-region = <&wifi_mem>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_CONN>;
+		status = "okay";
+	};
+
+	btif: btif@1100c000 {
+		compatible = "mediatek,btif";
+		reg = <0 0x1100c000 0 0x1000>,
+		      <0 0x11000b80 0 0x80>,
+		      <0 0x11000c00 0 0x80>;
+		interrupts = <GIC_SPI 138 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 155 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_INFRA_BTIF>,
+			 <&infracfg CLK_INFRA_AP_DMA>;
+		clock-names = "btifc", "apdmac";
+		status = "okay";
+	};
+};
+
+/ {
+	bt_btif: bluetooth {
+		compatible = "mediatek,mt6785-bt";
+		status = "okay";
+	};
+
+	gps_stp: gnss {
+		compatible = "mediatek,mt6785-stpgps";
+		status = "okay";
+	};
+
+	nvdata: nvdata {
+		compatible = "mediatek,mt6785-nvdata";
+		status = "okay";
 	};
 };
 
