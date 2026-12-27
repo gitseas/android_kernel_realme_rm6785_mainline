@@ -8,9 +8,11 @@
  *   - Direct spi_sync() matching vendor CTP_SPI_READ / CTP_SPI_WRITE
  *     (SPI_TANSFER_LEN = 512, DUMMY_BYTES = 1, GFP_DMA contiguous buffers),
  *   - Vendor MTK SPI CS timing (cs_setuptime=25 -> 230 ns, hold/idle 73 ns),
- *   - Exact eng_reset -> chip_ver_trim -> bootloader_reset (spi_rd_fast=0x40)
- *     -> Write_Partition -> BLD HW CRC -> fw_crc_enable -> boot_ready
- *     -> fw_info -> read_pid -> point_data_checksum IRQ flow,
+ *     capped at 8 MHz (15 MHz failed chip-id readback on Linux 7.3.4),
+ *   - Vendor 4.19 post-boot flow: chip_ver_trim -> bootloader_reset
+ *     (spi_rd_fast=0x40) -> Write_Partition -> BLD HW CRC -> fw_crc_enable
+ *     -> boot_ready -> fw_info -> read_pid -> post-boot host commands
+ *     (0x7c 0x28, 0x51, 0x78) -> point_data_checksum IRQ handler,
  *   - Oppo/Realme "FwUp" 0x50-byte firmware container auto-unwrapping,
  *   - Deferred firmware retry when /odm is not yet mounted during early probe.
  */
@@ -31,6 +33,7 @@
 #define OPPO_FWUP_HEADER_LEN	0x50
 #define NVT_SPI_TRANSFER_LEN	512
 #define NVT_SPI_DUMMY_BYTES	1
+#define NVT_SPI_MAX_FREQ_HZ	8000000
 #define NVT_SPI_WRITE_MASK(a)	((a) | 0x80)
 #define NVT_SPI_READ_MASK(a)	((a) & 0x7f)
 
@@ -40,8 +43,8 @@
 
 #define NVT_FW_RETRY_MS		1000
 #define NVT_FW_MAX_RETRIES	60
+#define NVT_INIT_DELAY_MS	2500
 
-#define NVT_ENG_RST_ADDR	0x7fff80
 #define NVT_SWRST_N8_ADDR	0x03f0fe
 #define NVT_SPI_RD_FAST_ADDR	0x03f310
 
@@ -180,12 +183,6 @@ static int nvt_write_addr(struct spi_device *spi, u32 addr, u8 data)
 	buf[0] = addr & 0x7f;
 	buf[1] = data;
 	return nvt_spi_write(spi, buf, sizeof(buf));
-}
-
-static void nvt_eng_reset(struct spi_device *spi)
-{
-	nvt_write_addr(spi, NVT_ENG_RST_ADDR, 0x5a);
-	mdelay(1);
 }
 
 static void nvt_bootloader_reset(struct spi_device *spi)
@@ -459,15 +456,37 @@ static int nvt_get_fw_info(struct nvt_ts_spi_data *data)
 				data->max_touches = NVT_TS_MAX_TOUCHES;
 			nvt_read_pid(data);
 			dev_info(data->dev,
-				 "fw_ver=0x%02x fw_type=0x%02x pid=0x%04x raw=%*ph\n",
-				 data->fw_ver, data->fw_sub_ver, data->nvt_pid,
-				 16, buf + 1);
+				 "fw_ver=0x%02x fw_type=0x%02x pid=0x%04x\n",
+				 data->fw_ver, data->fw_sub_ver, data->nvt_pid);
 			return 0;
 		}
 	}
 
 	dev_err(data->dev, "invalid FW info: %*ph\n", 16, buf + 1);
 	return -EIO;
+}
+
+static int nvt_send_host_cmd(struct spi_device *spi, u8 cmd, u8 subcmd,
+			     bool has_sub)
+{
+	u8 buf[3];
+	int i;
+
+	nvt_set_page(spi, NVT_EVENT_BUF_ADDR);
+	buf[0] = NVT_EVENT_HOST_CMD;
+	buf[1] = cmd;
+	buf[2] = subcmd;
+	nvt_spi_write(spi, buf, has_sub ? 3 : 2);
+
+	for (i = 0; i < 20; i++) {
+		mdelay(10);
+		buf[0] = NVT_EVENT_HOST_CMD;
+		buf[1] = 0xff;
+		if (!nvt_spi_read(spi, buf, 2) && buf[1] == 0x00)
+			return 0;
+	}
+
+	return -ETIMEDOUT;
 }
 
 static int nvt_ts_point_data_checksum(const u8 *buf, u8 length)
@@ -516,9 +535,10 @@ static int nvt_upload_firmware(struct nvt_ts_spi_data *data,
 
 	ret = nvt_check_fw_reset_state(data->spi, NVT_RESET_STATE_INIT, &status);
 	dev_info(data->dev, "fw boot status=0x%02x ret=%d\n", status, ret);
-	nvt_log_bld_hw_crc(data);
-	if (ret)
+	if (ret) {
+		nvt_log_bld_hw_crc(data);
 		return ret;
+	}
 
 	/* Match 4.19 nvt_fw_update_sub() post-boot reads. */
 	nvt_spi_read(data->spi, point_data, NVT_POINT_DATA_LEN + 1);
@@ -527,8 +547,19 @@ static int nvt_upload_firmware(struct nvt_ts_spi_data *data,
 		return ret;
 	memset(point_data, 0, sizeof(point_data));
 	nvt_spi_read(data->spi, point_data, NVT_POINT_DATA_LEN + 1);
-	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
 
+	/*
+	 * Match vendor 4.19 post-fw_check host commands (edge_limit,
+	 * charge_mode, and touch report activation sequence).
+	 */
+	if (nvt_send_host_cmd(data->spi, 0x7c, 0x28, true))
+		dev_warn(data->dev, "host cmd 0x7c 0x28 timed out\n");
+	if (nvt_send_host_cmd(data->spi, 0x51, 0x00, false))
+		dev_warn(data->dev, "host cmd 0x51 timed out\n");
+	if (nvt_send_host_cmd(data->spi, 0x78, 0x00, false))
+		dev_warn(data->dev, "host cmd 0x78 timed out\n");
+
+	nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
 	return 0;
 }
 
@@ -614,16 +645,10 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 		return;
 	}
 
-	/* Match 4.19 nvt_power_control(): eng_reset, then TP reset high. */
-	nvt_eng_reset(data->spi);
-	gpiod_set_value_cansleep(data->reset_gpio, 0);
-	msleep(20);
-
 	ret = nvt_check_chip_ver_trim(data);
-	if (ret) {
-		release_firmware(fw);
-		return;
-	}
+	if (ret)
+		dev_warn(dev, "chip id mismatch (%d), attempting firmware upload\n",
+			 ret);
 
 	ret = nvt_upload_firmware(data, fw);
 	release_firmware(fw);
@@ -703,10 +728,13 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 
 	/*
 	 * Match vendor 4.19 mtk_chip_config (cs_setuptime=25 @ 109.2 MHz,
-	 * cfg0=0x00180007, cfg1 low=0x07, SPI_MODE_0, MSB first).
+	 * cfg0=0x00180007, cfg1 low=0x07, SPI_MODE_0, MSB first). Cap SPI3
+	 * at 8 MHz because 15 MHz readback is unreliable on Linux 7.3.4.
 	 */
 	spi->bits_per_word = 8;
 	spi->mode = SPI_MODE_0;
+	if (!spi->max_speed_hz || spi->max_speed_hz > NVT_SPI_MAX_FREQ_HZ)
+		spi->max_speed_hz = NVT_SPI_MAX_FREQ_HZ;
 	spi->cs_setup.value = 230;
 	spi->cs_setup.unit = SPI_DELAY_UNIT_NSECS;
 	spi->cs_hold.value = 73;
@@ -738,7 +766,8 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 
 	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s, hz=%u)\n",
 		 data->irq, data->fw_name, spi->max_speed_hz);
-	schedule_delayed_work(&data->init_work, msecs_to_jiffies(2000));
+	schedule_delayed_work(&data->init_work,
+			      msecs_to_jiffies(NVT_INIT_DELAY_MS));
 	return 0;
 }
 

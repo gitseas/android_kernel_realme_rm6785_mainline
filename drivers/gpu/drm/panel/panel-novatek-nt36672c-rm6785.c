@@ -111,33 +111,34 @@ static int nt36672c_write_brightness(struct mipi_dsi_device *dsi, u16 level)
 static void nt36672c_send_init_seq(struct mipi_dsi_multi_context *ctx)
 {
 	/* vdd_tp_early_setting */
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0xc0);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0xc0);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x4b, 0x1f);
 	mipi_dsi_msleep(ctx, 10);
 
 	/* vdd_tp_setting */
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0xc0);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0xc0);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x4b, 0x0e);
 	mipi_dsi_msleep(ctx, 10);
 
 	/* init_setting_vdo (nt36672c_fhdp_dsi_vdo_tianma_zal1878.c) */
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0x25);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	/* Vendor 4.19 DSI_send_cmd_cmd() uses generic short 0x23 for cmd >= 0xB0. */
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0x25);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x18, 0x20);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0xf0);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0xf0);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x5a, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xa0, 0x08);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0x23);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0x23);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x00, 0x68);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x07, 0x20);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x08, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x09, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x05, 0x33);
 
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0x23);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0x23);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x0a, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x0b, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x0c, 0x00);
@@ -198,24 +199,24 @@ static void nt36672c_send_init_seq(struct mipi_dsi_multi_context *ctx)
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x70, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x71, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xa0, 0x11);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0xf0);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xd2, 0x52);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0xf0);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xd2, 0x52);
 
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0x24);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xe3, 0x03);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0xd0);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0x24);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xe3, 0x03);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0xd0);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x53, 0x22);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x54, 0x02);
 
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xff, 0x10);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xfb, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xff, 0x10);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xfb, 0x01);
 	/* Vendor table has count=1 for 0x3b, so only 0x03 is sent on wire. */
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x3b, 0x03);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xb0, 0x01);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xc0, 0x00);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xb0, 0x01);
+	mipi_dsi_generic_write_seq_multi(ctx, 0xc0, 0x00);
 
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x35, 0x00);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x55, 0x01);
