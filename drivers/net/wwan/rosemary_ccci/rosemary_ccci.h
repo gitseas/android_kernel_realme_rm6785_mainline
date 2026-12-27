@@ -539,6 +539,7 @@ enum ccci_port_kind {
 	PORT_KIND_TTY,
 	PORT_KIND_IOCTL,
 	PORT_KIND_MDX_STA,
+	PORT_KIND_SMEM,
 };
 
 /* a channel pair handed to userspace */
@@ -557,6 +558,8 @@ struct ccci_port {
 	atomic_t users;
 	unsigned long rx_drops;
 	u32 smem_off, smem_size;
+	u32 smem_state;
+	bool smem_poll_exit;
 	struct wwan_port *wwan;		/* instead of the char device */
 };
 

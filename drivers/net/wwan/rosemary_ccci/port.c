@@ -76,10 +76,17 @@
 #define CCCI_IOC_RESET_MD1_MD3_PCCIF	_IO('C', 45)
 #define CCCI_IOC_SIM_LOCK_RANDOM_PATTERN _IOW('C', 46, unsigned int)
 #define CCCI_IOC_SET_BOOT_DATA		_IOW('C', 47, unsigned int[16])
+#define CCCI_IOC_SMEM_BASE		_IOR('C', 48, unsigned int)
+#define CCCI_IOC_SMEM_LEN		_IOR('C', 49, unsigned int)
+#define CCCI_IOC_SMEM_TX_NOTIFY		_IOW('C', 50, unsigned int)
+#define CCCI_IOC_SMEM_RX_POLL		_IOR('C', 51, unsigned int)
+#define CCCI_IOC_SMEM_SET_STATE		_IOW('C', 52, unsigned int)
+#define CCCI_IOC_SMEM_GET_STATE		_IOR('C', 53, unsigned int)
 #define CCCI_IOC_SET_CCIF_CG		_IOW('C', 54, unsigned int)
 #define CCCI_IOC_SET_EFUN		_IOW('C', 55, int)
 #define CCCI_IOC_SET_MD_BOOT_MODE	_IOW('C', 58, unsigned int)
 #define CCCI_IOC_GET_MD_BOOT_MODE	_IOR('C', 59, unsigned int)
+#define CCCI_IOC_SMEM_POLL_EXIT		_IO('C', 76)
 #define CCCI_IOC_SET_HEADER		_IO('C', 112)
 #define CCCI_IOC_CLR_HEADER		_IO('C', 113)
 #define CCCI_IOC_MD_STA_POLL_START	0x4200U
@@ -163,6 +170,8 @@ static const struct {
 	{ "ccci_ss_xcap", CCCI_SS_XCAP_RX, CCCI_SS_XCAP_TX, 1, PORT_KIND_CH, false, NO_WWAN },
 	{ "ccci_bip", CCCI_BIP_RX, CCCI_BIP_TX, 1, PORT_KIND_CH, false, NO_WWAN },
 	{ "ccci_aud", CCCI_PCM_RX, CCCI_PCM_TX, 0, PORT_KIND_CH, true, NO_WWAN,
+	  NC_AUDIO, NC_AUDIO_SIZE },
+	{ "ccci_raw_audio", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_SMEM, false, NO_WWAN,
 	  NC_AUDIO, NC_AUDIO_SIZE },
 	{ "ccci_ioctl0", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_IOCTL, false, NO_WWAN },
 	{ "ccci_ioctl1", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_IOCTL, false, NO_WWAN },
@@ -327,7 +336,7 @@ static int port_open(struct inode *inode, struct file *file)
 			ccci_trigger_boot(port->md);
 		return nonseekable_open(inode, file);
 	}
-	if (port->kind != PORT_KIND_IOCTL) {
+	if (port->kind != PORT_KIND_IOCTL && port->kind != PORT_KIND_SMEM) {
 		if (atomic_inc_return(&port->users) > 1) {
 			atomic_dec(&port->users);
 			return -EBUSY;
@@ -362,7 +371,7 @@ static int port_release(struct inode *inode, struct file *file)
 		atomic_dec(&port->users);
 		return 0;
 	}
-	if (port->kind != PORT_KIND_IOCTL)
+	if (port->kind != PORT_KIND_IOCTL && port->kind != PORT_KIND_SMEM)
 		skb_queue_purge(&port->rxq);
 	atomic_dec(&port->users);
 	return 0;
@@ -683,6 +692,41 @@ static long port_unlocked_ioctl(struct file *file, unsigned int cmd,
 	case CCCI_IOC_SET_HEADER:
 	case CCCI_IOC_CLR_HEADER:
 	case _IO('C', 72):
+		return 0;
+	case CCCI_IOC_SMEM_BASE:
+		if (!port->smem_size)
+			return -ENODEV;
+		return put_user(lower_32_bits(md->nc_phys + port->smem_off),
+				(unsigned int __user *)arg);
+	case CCCI_IOC_SMEM_LEN:
+		if (!port->smem_size)
+			return -ENODEV;
+		return put_user(port->smem_size, (unsigned int __user *)arg);
+	case CCCI_IOC_SMEM_TX_NOTIFY:
+		return 0;
+	case CCCI_IOC_SMEM_RX_POLL: {
+		int ret;
+
+		if (!port->smem_size)
+			return -ENODEV;
+		port->smem_poll_exit = false;
+		ret = wait_event_interruptible(port->wq,
+					       READ_ONCE(port->smem_poll_exit) ||
+					       READ_ONCE(md->stopping));
+		if (ret)
+			return ret;
+		return READ_ONCE(md->stopping) ? -ESHUTDOWN : 0;
+	}
+	case CCCI_IOC_SMEM_SET_STATE:
+		if (!get_user(val, (int __user *)arg))
+			WRITE_ONCE(port->smem_state, val);
+		return 0;
+	case CCCI_IOC_SMEM_GET_STATE:
+		val = READ_ONCE(port->smem_state);
+		return put_user(val, (int __user *)arg);
+	case CCCI_IOC_SMEM_POLL_EXIT:
+		WRITE_ONCE(port->smem_poll_exit, true);
+		wake_up_interruptible(&port->wq);
 		return 0;
 	case CCCI_IOC_GET_MD_TYPE:
 		val = READ_ONCE(md->md_type);

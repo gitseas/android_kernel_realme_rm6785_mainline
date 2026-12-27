@@ -363,6 +363,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
 		/*
 		 * From the charger, not guessed: the MT6360 charger is this supply's
@@ -544,6 +547,7 @@ static enum power_supply_property mt6359_gauge_props[] = {
 	 * it. It returns with OCV anchoring.
 	 */
 	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,

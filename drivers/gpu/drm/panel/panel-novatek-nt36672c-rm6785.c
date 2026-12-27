@@ -15,6 +15,7 @@
 #include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/platform_device.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
@@ -32,6 +33,7 @@ struct nt36672c_rm6785 {
 	struct gpio_desc *enp_gpio;
 	struct gpio_desc *enn_gpio;
 	struct led_classdev lcd_led;
+	struct platform_device *led_pdev;
 	bool keep_boot_video;
 	bool resume_needed;
 };
@@ -458,12 +460,24 @@ static int nt36672c_rm6785_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "failed to register backlight\n");
 
-	/* Expose /sys/class/leds/lcd-backlight for Android lights HAL. */
+	/*
+	 * Expose /sys/class/leds/lcd-backlight under platform device
+	 * "leds-mt65xx" so vendor genfs_contexts labels brightness and
+	 * max_brightness as u:object_r:sysfs_leds:s0 for hal_light_default.
+	 */
 	ctx->lcd_led.name = "lcd-backlight";
 	ctx->lcd_led.max_brightness = NT36672C_MAX_BRIGHTNESS;
 	ctx->lcd_led.brightness = 768;
 	ctx->lcd_led.brightness_set_blocking = nt36672c_rm6785_led_set;
-	if (devm_led_classdev_register(dev, &ctx->lcd_led))
+	ctx->led_pdev = platform_device_register_simple("leds-mt65xx", -1,
+							NULL, 0);
+	if (IS_ERR(ctx->led_pdev)) {
+		dev_warn(dev, "failed to create leds-mt65xx platform device: %pe\n",
+			 ctx->led_pdev);
+		ctx->led_pdev = NULL;
+	}
+	if (devm_led_classdev_register(ctx->led_pdev ? &ctx->led_pdev->dev : dev,
+				       &ctx->lcd_led))
 		dev_warn(dev, "failed to register lcd-backlight LED class\n");
 
 	drm_panel_add(&ctx->panel);
@@ -485,6 +499,10 @@ static void nt36672c_rm6785_remove(struct mipi_dsi_device *dsi)
 	if (ctx->keep_boot_video)
 		return;
 
+	if (ctx->led_pdev) {
+		platform_device_unregister(ctx->led_pdev);
+		ctx->led_pdev = NULL;
+	}
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
 }

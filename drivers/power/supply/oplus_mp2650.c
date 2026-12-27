@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 
@@ -39,10 +40,134 @@ struct oplus_mp2650 {
 	struct i2c_client *client;
 	struct delayed_work work;
 	struct power_supply *usb_psy;
+	struct platform_device *chg_pdev;
+	struct power_supply *ac_mirror;
+	struct power_supply *usb_mirror;
+	int online;
+	int usb_type;
 	int last_iin_ma;
 	int last_ichg_ma;
 	int last_en;
 };
+
+static enum power_supply_property mp2650_mirror_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+};
+
+static int mp2650_ac_get_prop(struct power_supply *psy,
+			      enum power_supply_property psp,
+			      union power_supply_propval *val)
+{
+	struct oplus_mp2650 *mp = power_supply_get_drvdata(psy);
+	bool is_ac = READ_ONCE(mp->online) &&
+		     READ_ONCE(mp->usb_type) == POWER_SUPPLY_USB_TYPE_DCP;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = is_ac ? 1 : 0;
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = is_ac ? 2000000 : 0;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = is_ac ? 5000000 : 0;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int mp2650_usb_get_prop(struct power_supply *psy,
+			       enum power_supply_property psp,
+			       union power_supply_propval *val)
+{
+	struct oplus_mp2650 *mp = power_supply_get_drvdata(psy);
+	int type = READ_ONCE(mp->usb_type);
+	bool is_usb = READ_ONCE(mp->online) &&
+		      type != POWER_SUPPLY_USB_TYPE_DCP;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = is_usb ? 1 : 0;
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		if (!is_usb)
+			val->intval = 0;
+		else if (type == POWER_SUPPLY_USB_TYPE_CDP)
+			val->intval = 1500000;
+		else
+			val->intval = 500000;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = is_usb ? 5000000 : 0;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct power_supply_desc mp2650_ac_desc = {
+	.name = "ac",
+	.type = POWER_SUPPLY_TYPE_MAINS,
+	.properties = mp2650_mirror_props,
+	.num_properties = ARRAY_SIZE(mp2650_mirror_props),
+	.get_property = mp2650_ac_get_prop,
+};
+
+static const struct power_supply_desc mp2650_usb_desc = {
+	.name = "usb",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.properties = mp2650_mirror_props,
+	.num_properties = ARRAY_SIZE(mp2650_mirror_props),
+	.get_property = mp2650_usb_get_prop,
+};
+
+static void mp2650_register_mirrors(struct oplus_mp2650 *mp)
+{
+	struct power_supply_config cfg = { .drv_data = mp };
+	struct platform_device *pdev;
+
+	pdev = platform_device_register_simple("charger", -1, NULL, 0);
+	if (IS_ERR(pdev)) {
+		dev_warn(&mp->client->dev,
+			 "failed to create charger platform device: %pe\n",
+			 pdev);
+		return;
+	}
+	mp->chg_pdev = pdev;
+	mp->ac_mirror = power_supply_register(&pdev->dev, &mp2650_ac_desc,
+					      &cfg);
+	if (IS_ERR(mp->ac_mirror)) {
+		dev_warn(&mp->client->dev, "failed to register ac supply: %pe\n",
+			 mp->ac_mirror);
+		mp->ac_mirror = NULL;
+	}
+	mp->usb_mirror = power_supply_register(&pdev->dev, &mp2650_usb_desc,
+					       &cfg);
+	if (IS_ERR(mp->usb_mirror)) {
+		dev_warn(&mp->client->dev, "failed to register usb supply: %pe\n",
+			 mp->usb_mirror);
+		mp->usb_mirror = NULL;
+	}
+}
+
+static void mp2650_unregister_mirrors(struct oplus_mp2650 *mp)
+{
+	if (mp->usb_mirror) {
+		power_supply_unregister(mp->usb_mirror);
+		mp->usb_mirror = NULL;
+	}
+	if (mp->ac_mirror) {
+		power_supply_unregister(mp->ac_mirror);
+		mp->ac_mirror = NULL;
+	}
+	if (mp->chg_pdev) {
+		platform_device_unregister(mp->chg_pdev);
+		mp->chg_pdev = NULL;
+	}
+}
 
 static int mp2650_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val)
 {
@@ -83,6 +208,16 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 		if (!power_supply_get_property(mp->usb_psy,
 					       POWER_SUPPLY_PROP_USB_TYPE, &val))
 			usb_type = val.intval;
+	}
+
+	if (online != READ_ONCE(mp->online) ||
+	    usb_type != READ_ONCE(mp->usb_type)) {
+		WRITE_ONCE(mp->online, online);
+		WRITE_ONCE(mp->usb_type, usb_type);
+		if (mp->ac_mirror)
+			power_supply_changed(mp->ac_mirror);
+		if (mp->usb_mirror)
+			power_supply_changed(mp->usb_mirror);
 	}
 
 	if (!oplus_bq27541_ro_read(&bq) && bq.temp_valid) {
@@ -193,8 +328,11 @@ static int oplus_mp2650_probe(struct i2c_client *client)
 	mp->last_iin_ma = -1;
 	mp->last_ichg_ma = -1;
 	mp->last_en = -1;
+	mp->online = -1;
+	mp->usb_type = -1;
 	i2c_set_clientdata(client, mp);
 	INIT_DELAYED_WORK(&mp->work, mp2650_work);
+	mp2650_register_mirrors(mp);
 
 	dev_info(&client->dev, "mp2650 ready (st=%02x flt=%02x)\n", st, flt);
 	schedule_delayed_work(&mp->work, msecs_to_jiffies(2000));
@@ -206,6 +344,7 @@ static void oplus_mp2650_remove(struct i2c_client *client)
 	struct oplus_mp2650 *mp = i2c_get_clientdata(client);
 
 	cancel_delayed_work_sync(&mp->work);
+	mp2650_unregister_mirrors(mp);
 	if (mp->usb_psy)
 		power_supply_put(mp->usb_psy);
 }

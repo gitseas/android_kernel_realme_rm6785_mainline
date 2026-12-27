@@ -149,7 +149,7 @@
 		compatible = "mediatek,scp";
 	};
 
-	vibrator: vibrator {
+	vibrator: regulator_vibrator {
 		compatible = "mediatek,vibrator";
 		vibr-supply = <&mt6359_vibr_ldo_reg>;
 	};
@@ -496,7 +496,7 @@
 				function = LED_FUNCTION_FLASH;
 				color = <LED_COLOR_ID_WHITE>;
 				function-enumerator = <1>;
-				led-max-microamp = <37500>;
+				led-max-microamp = <200000>;
 				flash-max-microamp = <750000>;
 				flash-max-timeout-us = <1248000>;
 			};
@@ -506,7 +506,7 @@
 				function = LED_FUNCTION_FLASH;
 				color = <LED_COLOR_ID_WHITE>;
 				function-enumerator = <2>;
-				led-max-microamp = <37500>;
+				led-max-microamp = <200000>;
 				flash-max-microamp = <800000>;
 				flash-max-timeout-us = <1248000>;
 			};

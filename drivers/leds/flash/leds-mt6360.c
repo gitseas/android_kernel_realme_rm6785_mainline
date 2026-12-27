@@ -92,6 +92,8 @@ struct mt6360_priv {
 	unsigned int fled_torch_used;
 	bool strobe_timeout_irq;
 	unsigned int leds_active;
+	struct platform_device *torch_pdev;
+	unsigned int torch_level;
 	unsigned int leds_count;
 	struct mt6360_led leds[] __counted_by(leds_count);
 };
@@ -857,6 +859,87 @@ static void mt6360_request_strobe_timeout_irqs(struct platform_device *pdev,
 	}
 }
 
+static struct mt6360_priv *g_mt6360_torch_priv;
+static const unsigned char mt6360_torch_map[7] = {
+	1, 3, 5, 7, 9, 11, 13,
+};
+
+static ssize_t torchbrightness_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct mt6360_priv *priv = READ_ONCE(g_mt6360_torch_priv);
+
+	return sysfs_emit(buf, "%u\n", priv ? READ_ONCE(priv->torch_level) : 0);
+}
+
+static ssize_t torchbrightness_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct mt6360_priv *priv = READ_ONCE(g_mt6360_torch_priv);
+	int value, i, ret = 0;
+
+	if (!priv)
+		return -ENODEV;
+	if (kstrtoint(buf, 0, &value))
+		return -EINVAL;
+	value = clamp(value, 0, (int)ARRAY_SIZE(mt6360_torch_map));
+
+	for (i = 0; i < priv->leds_count; i++) {
+		struct mt6360_led *led = &priv->leds[i];
+		enum led_brightness b = 0;
+
+		if (led->led_no != MT6360_LED_FLASH1 &&
+		    led->led_no != MT6360_LED_FLASH2)
+			continue;
+		if (value > 0)
+			b = min_t(unsigned int, mt6360_torch_map[value - 1],
+				  led->flash.led_cdev.max_brightness);
+		ret = mt6360_torch_brightness_set(&led->flash.led_cdev, b);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(priv->torch_level, value);
+	return count;
+}
+static DEVICE_ATTR_RW(torchbrightness);
+
+static void mt6360_torch_compat_register(struct mt6360_priv *priv)
+{
+	struct platform_device *pdev;
+	int ret;
+
+	if (!(priv->leds_active & (BIT(MT6360_LED_FLASH1) |
+				   BIT(MT6360_LED_FLASH2))))
+		return;
+	pdev = platform_device_register_simple("flashlights_mt6360", -1,
+					       NULL, 0);
+	if (IS_ERR(pdev)) {
+		dev_warn(priv->dev, "failed to create flashlights_mt6360: %pe\n",
+			 pdev);
+		return;
+	}
+	ret = device_create_file(&pdev->dev, &dev_attr_torchbrightness);
+	if (ret) {
+		dev_warn(priv->dev, "failed to create torchbrightness: %d\n",
+			 ret);
+		platform_device_unregister(pdev);
+		return;
+	}
+	WRITE_ONCE(g_mt6360_torch_priv, priv);
+	priv->torch_pdev = pdev;
+}
+
+static void mt6360_torch_compat_unregister(struct mt6360_priv *priv)
+{
+	if (!priv->torch_pdev)
+		return;
+	WRITE_ONCE(g_mt6360_torch_priv, NULL);
+	device_remove_file(&priv->torch_pdev->dev, &dev_attr_torchbrightness);
+	platform_device_unregister(priv->torch_pdev);
+	priv->torch_pdev = NULL;
+}
+
 static int mt6360_led_probe(struct platform_device *pdev)
 {
 	struct mt6360_priv *priv;
@@ -943,6 +1026,7 @@ static int mt6360_led_probe(struct platform_device *pdev)
 	 * NULL dereference at probe (LEAD-NOTE-23).
 	 */
 	mt6360_request_strobe_timeout_irqs(pdev, priv);
+	mt6360_torch_compat_register(priv);
 
 	platform_set_drvdata(pdev, priv);
 	return 0;
@@ -956,6 +1040,7 @@ static void mt6360_led_remove(struct platform_device *pdev)
 {
 	struct mt6360_priv *priv = platform_get_drvdata(pdev);
 
+	mt6360_torch_compat_unregister(priv);
 	mt6360_v4l2_flash_release(priv);
 }
 
