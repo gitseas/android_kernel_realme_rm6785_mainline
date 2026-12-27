@@ -46,6 +46,11 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 
+#include <linux/mm.h>
+#include <linux/vmalloc.h>
+#ifdef CONFIG_ARM64
+#include <asm/cacheflush.h>
+#endif
 #include "rosemary_ccci.h"
 
 /*
@@ -1946,6 +1951,16 @@ err_off:
 	return ret;
 }
 
+void ccci_trigger_boot(struct ccci_md *md)
+{
+	if (stage_limit() < 2 || READ_ONCE(md->stopping))
+		return;
+	if (atomic_cmpxchg(&md->boot_started, 0, 1))
+		return;
+	dev_info(md->dev, "starting modem (stop_after %s)\n", stop_after ?: "?");
+	queue_work(system_long_wq, &md->boot_work);
+}
+
 static void boot_work(struct work_struct *work)
 {
 	struct ccci_md *md = container_of(work, struct ccci_md, boot_work);
@@ -2106,6 +2121,48 @@ static int rosemary_ccci_reboot(struct notifier_block *nb, unsigned long action,
 	return NOTIFY_DONE;
 }
 
+static void ccci_vunmap(void *addr)
+{
+	vunmap(addr);
+}
+
+static void *ccci_map_smem_wc(struct device *dev, phys_addr_t phys, size_t size)
+{
+	unsigned long off = offset_in_page(phys);
+	struct page **pages;
+	unsigned int npages, i;
+	unsigned long pfn;
+	void *p;
+
+	p = devm_memremap(dev, phys, size, MEMREMAP_WC);
+	if (!IS_ERR(p))
+		return p;
+
+	if (!pfn_valid(__phys_to_pfn(phys)))
+		return p;
+
+	phys &= PAGE_MASK;
+	npages = PAGE_ALIGN(size + off) >> PAGE_SHIFT;
+#ifdef CONFIG_ARM64
+	dcache_clean_inval_poc((unsigned long)phys_to_virt(phys),
+			       (unsigned long)phys_to_virt(phys) +
+				       (unsigned long)npages * PAGE_SIZE);
+#endif
+	pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return ERR_PTR(-ENOMEM);
+	pfn = __phys_to_pfn(phys);
+	for (i = 0; i < npages; i++)
+		pages[i] = pfn_to_page(pfn + i);
+	p = vmap(pages, npages, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kvfree(pages);
+	if (!p)
+		return ERR_PTR(-ENOMEM);
+	if (devm_add_action_or_reset(dev, ccci_vunmap, p))
+		return ERR_PTR(-ENOMEM);
+	return p + off;
+}
+
 static int rosemary_ccci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2212,10 +2269,10 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	}
 
 	/* the two share-memory windows, mapped uncached like the modem sees them */
-	md->nc = devm_memremap(dev, md->nc_phys, md->nc_size, MEMREMAP_WC);
+	md->nc = ccci_map_smem_wc(dev, md->nc_phys, md->nc_size);
 	if (IS_ERR(md->nc))
 		return dev_err_probe(dev, PTR_ERR(md->nc), "ap_md_nc_smem\n");
-	md->c = devm_memremap(dev, md->c_phys, md->c_size, MEMREMAP_WC);
+	md->c = ccci_map_smem_wc(dev, md->c_phys, md->c_size);
 	if (IS_ERR(md->c))
 		return dev_err_probe(dev, PTR_ERR(md->c), "ap_md_c_smem\n");
 
@@ -2287,10 +2344,13 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	 * far did. stop_after still decides how far the boot goes (m2 by default, m4 for a
 	 * full run to "ready").
 	 */
-	if (stage_limit() >= 2) {
-		dev_info(dev, "probed: starting the modem now (stop_after %s), as stock does at probe\n",
+	if (stage_limit() == 2) {
+		dev_info(dev, "probed: starting the modem now (stop_after %s)\n",
 			 stop_after ?: "?");
-		queue_work(system_long_wq, &md->boot_work);
+		ccci_trigger_boot(md);
+	} else if (stage_limit() >= 3) {
+		dev_info(dev, "probed: waiting for ccci_mdinit to start the modem (stop_after %s)\n",
+			 stop_after ?: "?");
 	} else {
 		dev_info(dev, "probed: stop_after %s, the modem stays %s until a boot request\n",
 			 stop_after ?: "?", ccci_state_name(md->state));

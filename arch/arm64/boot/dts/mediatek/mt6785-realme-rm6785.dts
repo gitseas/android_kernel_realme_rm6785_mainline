@@ -236,6 +236,12 @@
 		compatible = "oplus,bq27541-battery";
 		reg = <0x55>;
 	};
+
+	mp2650-charger@5c {
+		compatible = "oplus,mp2650-charger";
+		reg = <0x5c>;
+		oplus,usb-supply = <&rm6785_charger>;
+	};
 };
 
 &rm6785_spi3 {
@@ -610,10 +616,65 @@
 	regulator-max-microvolt = <3000000>;
 };
 
+/*
+ * LK boots MD1 before the kernel starts, and rosemary_ccci leaves the loader's
+ * power state untouched on attach. Keep the modem and SIM supplies active so
+ * regulator_late_cleanup does not power them down ~30 s after boot.
+ */
+&mt6359_vmodem_buck_reg {
+	regulator-always-on;
+};
+
+&mt6359_vsram_md_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vsim1_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vsim2_ldo_reg {
+	regulator-always-on;
+};
+
+/*
+ * MD1 RF front-end, transceiver, PA, and modem clock rails have no kernel
+ * consumer, so keep them enabled across regulator_late_cleanup() (~30 s after
+ * boot) while the modem firmware manages RF TX/RX directly.
+ */
+&mt6359_vpa_buck_reg {
+	regulator-always-on;
+};
+
+&mt6359_vfe28_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vrf18_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vrf12_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vrfck_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vrfck_1_ldo_reg {
+	regulator-always-on;
+};
+
+&mt6359_vbbck_ldo_reg {
+	regulator-always-on;
+};
+
 /* --------------------------------------------------------------- pinctrl */
 
 &pio {
-	mediatek,modem-inputs = <140 141>;
+	/* 20682 GPIO_FDD_BAND_SUPPORT_DETECT_1..4 and SIM1/2 hot plug */
+	mediatek,modem-inputs = <87 88 74 73 140 141>;
 
 	i2c5_pins: i2c5-pins {
 		pins-bus {
@@ -933,6 +994,63 @@
 	nvdata: nvdata {
 		compatible = "mediatek,mt6785-nvdata";
 		status = "okay";
+	};
+};
+
+/* -------------------------------------------------------------- modem */
+
+&{/soc} {
+	ccci: modem@10209000 {
+		compatible = "xiaomi,rosemary-ccci";
+		status = "okay";
+
+		reg = <0 0x10209000 0 0x1000>,
+		      <0 0x1020a000 0 0x1000>;
+		reg-names = "ap-ccif", "md-ccif";
+
+		interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 175 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 77 IRQ_TYPE_EDGE_FALLING>;
+		interrupt-names = "ccif", "ccif-exception", "md-wdt";
+
+		clocks = <&infracfg CLK_INFRA_CCIF_AP>,
+			 <&infracfg CLK_INFRA_CCIF_MD>,
+			 <&infracfg CLK_INFRA_CCIF1_AP>,
+			 <&infracfg CLK_INFRA_CCIF1_MD>,
+			 <&infracfg CLK_INFRA_CCIF2_AP>,
+			 <&infracfg CLK_INFRA_CCIF2_MD>,
+			 <&infracfg CLK_INFRA_CCIF4_MD>;
+		clock-names = "infra-ccif-ap", "infra-ccif-md",
+			      "infra-ccif1-ap", "infra-ccif1-md",
+			      "infra-ccif2-ap", "infra-ccif2-md",
+			      "infra-ccif4-md";
+
+		power-domains = <&spm MT6785_POWER_DOMAIN_MD>;
+		vmodem-supply = <&mt6359_vmodem_buck_reg>;
+		vsram-md-supply = <&mt6359_vsram_md_ldo_reg>;
+		resets = <&watchdog MT6785_TOPRGU_MD_RST>;
+		mediatek,spm = <&scpsys>;
+		mediatek,dpmaif = <&dpmaif>;
+	};
+
+	dpmaif: dpmaif@10014000 {
+		compatible = "xiaomi,rosemary-dpmaif";
+		status = "okay";
+
+		reg = <0 0x10014000 0 0x1000>,
+		      <0 0x1022d000 0 0x1000>,
+		      <0 0x1022c000 0 0x1000>,
+		      <0 0x1022e000 0 0x1000>;
+		reg-names = "ao-ul", "pd-ul", "pd-md-misc", "sram";
+
+		interrupts = <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "dpmaif";
+
+		clocks = <&infracfg CLK_INFRA_DPMAIF>,
+			 <&topckgen CLK_TOP_DPMAIF>;
+		clock-names = "infra-dpmaif", "top-dpmaif";
+
+		mediatek,dpmaif-capability = <6>;
 	};
 };
 

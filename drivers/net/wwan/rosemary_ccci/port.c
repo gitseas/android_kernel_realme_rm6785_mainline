@@ -52,12 +52,36 @@
 #define CCCI_IOC_MD_RESET		_IO('C', 0)
 #define CCCI_IOC_GET_MD_STATE		_IOR('C', 1, int)
 #define CCCI_IOC_SEND_STOP_MD_REQ	_IO('C', 4)
+#define CCCI_IOC_DO_MD_RST		_IO('C', 6)
+#define CCCI_IOC_SEND_RUNTIME_DATA	_IO('C', 7)
+#define CCCI_IOC_GET_MD_INFO		_IOR('C', 8, unsigned int)
+#define CCCI_IOC_GET_MD_EX_TYPE		_IOR('C', 9, unsigned int)
 #define CCCI_IOC_FORCE_MD_ASSERT	_IO('C', 10)
 #define CCCI_IOC_WDT_MD			_IO('C', 11)
+#define CCCI_IOC_DO_STOP_MD		_IO('C', 12)
+#define CCCI_IOC_DO_START_MD		_IO('C', 13)
 #define CCCI_IOC_RELOAD_MD_TYPE		_IO('C', 25)
+#define CCCI_IOC_SEND_BATTERY_INFO	_IO('C', 21)
+#define CCCI_IOC_SET_MD_IMG_EXIST	_IOW('C', 29, unsigned int)
+#define CCCI_IOC_GET_MD_IMG_EXIST	_IOR('C', 30, unsigned int)
 #define CCCI_IOC_GET_MD_TYPE		_IOR('C', 31, int)
 #define CCCI_IOC_STORE_MD_TYPE		_IOW('C', 32, int)
+#define CCCI_IOC_GET_EXT_MD_POST_FIX	_IOR('C', 34, unsigned int)
+#define CCCI_IOC_AP_ENG_BUILD		_IOW('C', 36, unsigned int)
+#define CCCI_IOC_GET_MD_MEM_SIZE	_IOR('C', 37, unsigned int)
+#define CCCI_IOC_GET_CFG_SETTING	_IOW('C', 39, unsigned int)
+#define CCCI_IOC_SET_MD_SBP_CFG		_IOW('C', 40, unsigned int)
+#define CCCI_IOC_GET_MD_SBP_CFG		_IOW('C', 41, unsigned int)
+#define CCCI_IOC_GET_MD_PROTOCOL_TYPE	_IOR('C', 42, char[16])
+#define CCCI_IOC_RESET_MD1_MD3_PCCIF	_IO('C', 45)
+#define CCCI_IOC_SIM_LOCK_RANDOM_PATTERN _IOW('C', 46, unsigned int)
+#define CCCI_IOC_SET_BOOT_DATA		_IOW('C', 47, unsigned int[16])
+#define CCCI_IOC_SET_CCIF_CG		_IOW('C', 54, unsigned int)
 #define CCCI_IOC_SET_EFUN		_IOW('C', 55, int)
+#define CCCI_IOC_SET_MD_BOOT_MODE	_IOW('C', 58, unsigned int)
+#define CCCI_IOC_GET_MD_BOOT_MODE	_IOR('C', 59, unsigned int)
+#define CCCI_IOC_SET_HEADER		_IO('C', 112)
+#define CCCI_IOC_CLR_HEADER		_IO('C', 113)
 #define CCCI_IOC_MD_STA_POLL_START	0x4200U
 #define CCCI_IOC_MD_STA_POLL_ACK	0x4201U
 
@@ -146,6 +170,8 @@ static const struct {
 	{ "ccci_ioctl3", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_IOCTL, false, NO_WWAN },
 	{ "ccci_ioctl4", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_IOCTL, false, NO_WWAN },
 	{ "ccci_mdx_sta", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_MDX_STA, false, NO_WWAN },
+	{ "ccci_md1_sta", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_MDX_STA, false, NO_WWAN },
+	{ "ccci_monitor", CCCI_VIRT_CH, CCCI_VIRT_CH, 0, PORT_KIND_CH, true, NO_WWAN },
 };
 
 static const struct class ccci_class = { .name = "ccci" };
@@ -297,6 +323,8 @@ static int port_open(struct inode *inode, struct file *file)
 		spin_unlock_irqrestore(&port->md->mdx_lock, flags);
 		atomic_inc(&port->users);
 		file->private_data = client;
+		if (!strcmp(port->name, "ccci_md1_sta"))
+			ccci_trigger_boot(port->md);
 		return nonseekable_open(inode, file);
 	}
 	if (port->kind != PORT_KIND_IOCTL) {
@@ -313,6 +341,8 @@ static int port_open(struct inode *inode, struct file *file)
 	} else {
 		atomic_inc(&port->users);
 	}
+	if (port->rx_ch == CCCI_FS_RX)
+		ccci_trigger_boot(port->md);
 	file->private_data = port;
 	return nonseekable_open(inode, file);
 }
@@ -622,6 +652,38 @@ static long port_unlocked_ioctl(struct file *file, unsigned int cmd,
 	case CCCI_IOC_GET_MD_STATE:
 		val = ccci_userspace_md_state(READ_ONCE(md->state));
 		return put_user(val, (int __user *)arg);
+	case CCCI_IOC_GET_MD_INFO:
+	case CCCI_IOC_GET_MD_EX_TYPE:
+	case CCCI_IOC_GET_MD_BOOT_MODE:
+	case _IOR('C', 72, unsigned int):
+		return put_user(0U, (unsigned int __user *)arg);
+	case CCCI_IOC_GET_EXT_MD_POST_FIX:
+		return copy_to_user((char __user *)arg, "", 1) ? -EFAULT : 0;
+	case CCCI_IOC_GET_MD_IMG_EXIST:
+		return put_user(1U, (unsigned int __user *)arg);
+	case CCCI_IOC_GET_MD_MEM_SIZE:
+		return put_user(md->md_mem_size, (unsigned int __user *)arg);
+	case CCCI_IOC_GET_MD_PROTOCOL_TYPE:
+		return copy_to_user((char __user *)arg, "LR13", 5) ? -EFAULT : 0;
+	case CCCI_IOC_DO_MD_RST:
+	case CCCI_IOC_SEND_RUNTIME_DATA:
+	case CCCI_IOC_DO_STOP_MD:
+	case CCCI_IOC_DO_START_MD:
+	case CCCI_IOC_SEND_BATTERY_INFO:
+	case CCCI_IOC_SET_MD_IMG_EXIST:
+	case CCCI_IOC_AP_ENG_BUILD:
+	case CCCI_IOC_GET_CFG_SETTING:
+	case CCCI_IOC_SET_MD_SBP_CFG:
+	case CCCI_IOC_GET_MD_SBP_CFG:
+	case CCCI_IOC_RESET_MD1_MD3_PCCIF:
+	case CCCI_IOC_SIM_LOCK_RANDOM_PATTERN:
+	case CCCI_IOC_SET_BOOT_DATA:
+	case CCCI_IOC_SET_CCIF_CG:
+	case CCCI_IOC_SET_MD_BOOT_MODE:
+	case CCCI_IOC_SET_HEADER:
+	case CCCI_IOC_CLR_HEADER:
+	case _IO('C', 72):
+		return 0;
 	case CCCI_IOC_GET_MD_TYPE:
 		val = READ_ONCE(md->md_type);
 		return put_user(val, (int __user *)arg);
@@ -678,12 +740,77 @@ static const struct file_operations port_fops = {
 	.mmap = port_mmap,
 };
 
+static struct ccci_md *g_ccci_md;
+
 static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
 			    char *buf)
 {
 	return sysfs_emit(buf, "6\n");
 }
 static struct kobj_attribute ccci_version_attr = __ATTR_RO(version);
+
+static ssize_t lk_md_show(struct kobject *kobj, struct kobj_attribute *attr,
+			  char *buf)
+{
+	struct ccci_md *md = READ_ONCE(g_ccci_md);
+
+	if (!md || md->no_boot_info)
+		return sysfs_emit(buf, "LK Load MD:[Disabled](0x00000000)\n");
+	return sysfs_emit(buf,
+			  "LK Load MD:[Enabled](0x00000001)\nLK load MD success!\n");
+}
+static struct kobj_attribute ccci_lk_md_attr = __ATTR_RO(lk_md);
+
+static ssize_t kcfg_setting_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct ccci_md *md = READ_ONCE(g_ccci_md);
+	u32 img_type = md ? md->md_img_type : 0;
+	char c_en = ((img_type >= 6 && img_type <= 8) || img_type >= 10) ?
+		    '1' : '0';
+	int len;
+
+	len = sysfs_emit(buf,
+			 "[modem num]:1\n"
+			 "[modem en]:1-0-0-0-0\n"
+			 "[MTK_ECCCI_C2K]:%c\n"
+			 "[ccci_drv_ver]:V2\n"
+			 "[MTK_MD_CAP]:%u\n",
+			 c_en, img_type);
+	return len + sysfs_emit_at(buf, len, "total:%d\n", len);
+}
+static struct kobj_attribute ccci_kcfg_attr = __ATTR_RO(kcfg_setting);
+
+static ssize_t boot_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	struct ccci_md *md = READ_ONCE(g_ccci_md);
+
+	return sysfs_emit(buf, "md1:%d\n", md ? (int)md->state : 0);
+}
+
+static ssize_t boot_store(struct kobject *kobj, struct kobj_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct ccci_md *md = READ_ONCE(g_ccci_md);
+
+	if (md)
+		ccci_trigger_boot(md);
+	return count;
+}
+static struct kobj_attribute ccci_boot_attr = __ATTR_RW(boot);
+
+static struct attribute *ccci_kobj_attrs[] = {
+	&ccci_version_attr.attr,
+	&ccci_lk_md_attr.attr,
+	&ccci_kcfg_attr.attr,
+	&ccci_boot_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group ccci_kobj_group = {
+	.attrs = ccci_kobj_attrs,
+};
 
 static int wwan_start(struct wwan_port *wp)
 {
@@ -830,9 +957,10 @@ int ccci_ports_init(struct ccci_md *md)
 			goto err_ports;
 		port->cdev_added = true;
 	}
+	WRITE_ONCE(g_ccci_md, md);
 	md->ccci_kobj = kobject_create_and_add("ccci", kernel_kobj);
-	if (md->ccci_kobj && sysfs_create_file(md->ccci_kobj,
-					       &ccci_version_attr.attr)) {
+	if (md->ccci_kobj && sysfs_create_group(md->ccci_kobj,
+						&ccci_kobj_group)) {
 		kobject_put(md->ccci_kobj);
 		md->ccci_kobj = NULL;
 	}
@@ -855,10 +983,11 @@ void ccci_ports_exit(struct ccci_md *md)
 	if (!md->ports)
 		return;
 	if (md->ccci_kobj) {
-		sysfs_remove_file(md->ccci_kobj, &ccci_version_attr.attr);
+		sysfs_remove_group(md->ccci_kobj, &ccci_kobj_group);
 		kobject_put(md->ccci_kobj);
 		md->ccci_kobj = NULL;
 	}
+	WRITE_ONCE(g_ccci_md, NULL);
 	ccci_ports_online(md, false);
 	for (i = 0; i < md->num_ports; i++) {
 		port_destroy(md, i);

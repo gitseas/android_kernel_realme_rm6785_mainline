@@ -167,11 +167,19 @@ static int region_lookup(struct ccci_md *md, const char *name,
 /* map the loader's tag list; it is no-map, so a plain remap is what is left */
 static void __iomem *tags_map(struct ccci_md *md)
 {
+	void *p;
+
 	if (md->tags)
 		return md->tags;
 	if (!md->tag_base || md->tag_size < LK_INFO_LD_MD_ERRNO + 16)
 		return NULL;
-	md->tags = devm_ioremap(md->dev, md->tag_base, md->tag_size);
+	p = devm_memremap(md->dev, md->tag_base, md->tag_size, MEMREMAP_WC);
+	if (IS_ERR(p))
+		p = devm_memremap(md->dev, md->tag_base, md->tag_size, MEMREMAP_WB);
+	if (!IS_ERR(p))
+		md->tags = (__force void __iomem *)p;
+	else
+		md->tags = devm_ioremap(md->dev, md->tag_base, md->tag_size);
 	return md->tags;
 }
 

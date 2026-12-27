@@ -486,6 +486,7 @@ struct ccci_md {
 
 	/* boot */
 	struct work_struct boot_work;
+	atomic_t boot_started;
 	struct notifier_block reboot_nb;
 	struct mutex stop_lock;	/* serialize reboot, shutdown and remove */
 	bool stopping;		/* terminal shutdown/remove, visible to workers */
@@ -616,6 +617,7 @@ void ccci_recv_control(struct ccci_md *md, const struct ccci_header *h,
 void ccci_ee_on_channel(struct ccci_md *md, unsigned int ch);
 void ccci_md_stop(struct ccci_md *md);
 void ccci_set_state(struct ccci_md *md, enum ccci_state state);
+void ccci_trigger_boot(struct ccci_md *md);
 
 /* the state's name, for logs and the debugfs dump */
 const char *ccci_state_name(enum ccci_state state);
