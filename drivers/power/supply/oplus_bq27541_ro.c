@@ -92,6 +92,8 @@ static int bq_sample_locked(struct oplus_bq_ro *bq, struct oplus_bq27541_data *o
 	ret = bq_read_word(bq->client, bq->regs.volt, &raw_volt);
 	if (ret)
 		return ret;
+	if (bq->dev_type == DEV_TYPE_BQ28Z610 && raw_volt >= 5600 && raw_volt <= 9200)
+		raw_volt /= 2;
 	if (raw_soc > 100 || raw_volt < 2800 || raw_volt > 4600)
 		return -ERANGE;
 

@@ -70,7 +70,7 @@ static const struct drm_display_mode nt36672c_mode_60 = {
 	.vtotal = 2400 + 1291 + 10 + 10,
 	.width_mm = 68,
 	.height_mm = 150,
-	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	.type = DRM_MODE_TYPE_DRIVER,
 };
 
 static const struct drm_display_mode nt36672c_mode_90 = {
@@ -85,7 +85,7 @@ static const struct drm_display_mode nt36672c_mode_90 = {
 	.vtotal = 2400 + 54 + 10 + 10,
 	.width_mm = 68,
 	.height_mm = 150,
-	.type = DRM_MODE_TYPE_DRIVER,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
 static int nt36672c_write_bctrl(struct mipi_dsi_device *dsi)

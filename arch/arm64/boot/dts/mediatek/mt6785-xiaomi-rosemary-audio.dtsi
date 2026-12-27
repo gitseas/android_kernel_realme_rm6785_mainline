@@ -123,7 +123,7 @@
  * power key; this adds the second child, which mtk-pmic-keys takes in order and
  * matches to the PMIC's "homekey" interrupt.
  */
-&{/soc/pwrap@1000d000/pmic/keys} {
+&{/soc/pwrap@1000d000/main_pmic/keys} {
 	home {
 		linux,keycodes = <KEY_VOLUMEUP>;
 		wakeup-source;

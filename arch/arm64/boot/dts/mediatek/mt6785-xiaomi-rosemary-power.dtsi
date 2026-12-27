@@ -63,7 +63,7 @@
  * ADC has the same channel numbering but different channels, and reading channel 4
  * of it gave a constant 9.153 V.
  */
-&{/soc/pwrap@1000d000/pmic/gauge} {
+&{/soc/pwrap@1000d000/main_pmic/gauge} {
 	io-channels = <&{/soc/i2c@11016000/pmic@34/adc} 4>, <&pmic_adc 1>;
 	io-channel-names = "vbat", "ntc";
 };

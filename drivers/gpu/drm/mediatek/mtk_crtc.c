@@ -661,6 +661,14 @@ static void mtk_crtc_ddp_irq(void *data)
 		mtk_crtc_ddp_config(crtc, NULL);
 #endif
 	mtk_drm_finish_page_flip(mtk_crtc);
+
+	if (drm_crtc_index(crtc) == 0) {
+		extern bool rm6785_disp_owns_ovl0(void);
+		extern void rm6785_disp_hw_vsync(void);
+
+		if (rm6785_disp_owns_ovl0())
+			rm6785_disp_hw_vsync();
+	}
 }
 
 static int mtk_crtc_enable_vblank(struct drm_crtc *crtc)

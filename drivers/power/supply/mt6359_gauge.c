@@ -311,6 +311,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 
 	if (!oplus_bq27541_ro_read(&bq)) {
 		switch (psp) {
+		case POWER_SUPPLY_PROP_PRESENT:
+			val->intval = 1;
+			return 0;
 		case POWER_SUPPLY_PROP_STATUS:
 			if (power_supply_am_i_supplied(psy) > 0) {
 				ret = power_supply_get_property_from_supplier(psy,
@@ -357,6 +360,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	}
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = 1;
+		return 0;
 	case POWER_SUPPLY_PROP_STATUS:
 		/*
 		 * From the charger, not guessed: the MT6360 charger is this supply's
@@ -537,6 +543,7 @@ static enum power_supply_property mt6359_gauge_props[] = {
 	 * that took capacity out, because the counter starts wherever the loader left
 	 * it. It returns with OCV anchoring.
 	 */
+	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,

@@ -208,6 +208,23 @@
 	mediatek,cphy;
 };
 
+/*
+ * External Oplus/TI fuel gauge (bq27541) on I2C7 (0x55), matching vendor
+ * oppo6785_20682_charger.dtsi. Explicit node needed because i2c7 is
+ * redirected away from the stock DTBO overlay above.
+ */
+&rm6785_i2c7 {
+	status = "okay";
+	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c7_pins>;
+
+	bq27541-battery@55 {
+		compatible = "oplus,bq27541-battery";
+		reg = <0x55>;
+	};
+};
+
 &rm6785_spi3 {
 	status = "okay";
 	mediatek,pad-select = <0>;
@@ -478,7 +495,7 @@
 	};
 };
 
-&{/soc/pwrap@1000d000/pmic/gauge} {
+&{/soc/pwrap@1000d000/main_pmic/gauge} {
 	power-supplies = <&rm6785_charger>;
 	io-channels = <&{/soc/i2c@11016000/pmic@34/adc} 4>;
 	io-channel-names = "vbat";
@@ -589,6 +606,14 @@
 		pins-bus {
 			pinmux = <PINMUX_GPIO28__FUNC_SCL5>,
 				 <PINMUX_GPIO29__FUNC_SDA5>;
+			bias-pull-up;
+		};
+	};
+
+	i2c7_pins: i2c7-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO198__FUNC_SCL7>,
+				 <PINMUX_GPIO199__FUNC_SDA7>;
 			bias-pull-up;
 		};
 	};

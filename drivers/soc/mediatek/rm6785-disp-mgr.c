@@ -43,7 +43,7 @@ static inline bool bg_screen_is_on(void) { return true; }
 #define DISP_SESSION_DEVICE	"mtk_disp_mgr"
 #define DISP_NO_ION_FD		((int)(~0U >> 1))
 #define RSZ_RES_LIST_NUM	8
-#define MULTI_CONFIG_NUM	2
+#define MULTI_CONFIG_NUM	3
 #define MAKE_DISP_FORMAT_ID(id, bpp) (((id) << 8) | (bpp))
 #define DISP_SESSION_TYPE(id)	(((id) >> 16) & 0xff)
 #define MAKE_DISP_SESSION(t, d)	((unsigned int)((t) << 16 | (d)))
@@ -309,6 +309,7 @@ enum DISP_CAP_OUTPUT_PASS { DISP_OUTPUT_CAP_SINGLE_PASS = 0 };
 enum DISP_FEATURE {
 	DISP_FEATURE_HRT = 0x00000002,
 	DISP_FEATURE_FENCE_WAIT = 0x00000008,
+	DISP_FEATURE_DYNFPS = 0x00000800,
 };
 
 struct disp_caps_info {
@@ -409,7 +410,7 @@ struct multi_configs {
 #define BG_DISP_W		1080U
 #define BG_DISP_H		2400U
 #define BG_DISP_DEFAULT_PITCH	(1088U * 4U)
-#define BG_DISP_VSYNC_NS	16666667ULL
+#define BG_DISP_VSYNC_NS	11111111ULL
 #define BG_DISP_MAX_SLOTS	64
 #define BG_ZC_RING_SIZE		16
 
@@ -571,6 +572,25 @@ static irqreturn_t __maybe_unused bg_rdma_vsync_isr(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+void rm6785_disp_hw_vsync(void);
+void rm6785_disp_hw_vsync(void)
+{
+	struct bg_disp_state *d = g_disp;
+	ktime_t now_kt;
+	u64 now;
+
+	if (!d || !d->fbdc_active)
+		return;
+	now_kt = ktime_get();
+	now = ktime_to_ns(now_kt);
+	d->vsync_ts = now;
+	WRITE_ONCE(d->hw_vsync_last_ns, now);
+	bg_signal_vsync_fences(d, now_kt);
+	atomic_inc(&d->vsync_cnt);
+	wake_up_interruptible_all(&d->vsync_wq);
+}
+EXPORT_SYMBOL_GPL(rm6785_disp_hw_vsync);
+
 static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 {
 	struct bg_disp_state *d = container_of(t, struct bg_disp_state, vsync_timer);
@@ -578,14 +598,14 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	u64 now = ktime_to_ns(now_kt);
 	u64 period_ns = bg_screen_is_on() ? BG_DISP_VSYNC_NS : 250000000ULL;
 
-	if (d->rdma_regs && bg_screen_is_on()) {
+	if (bg_screen_is_on()) {
 		if (now - READ_ONCE(d->hw_vsync_last_ns) < 40000000ULL) {
-			/* Real hardware RDMA0 VSYNC is active — stay quiet! */
+			/* Real hardware OVL0/RDMA0 VSYNC is active — stay quiet. */
 			hrtimer_forward_now(t, ns_to_ktime(100000000ULL));
 			return HRTIMER_RESTART;
 		}
 		/* Re-arm RDMA_FRAME_START IRQ after display resume if needed */
-		if (readl(d->rdma_regs + 0x000U) != BIT(1))
+		if (d->rdma_regs && readl(d->rdma_regs + 0x000U) != BIT(1))
 			writel(BIT(1), d->rdma_regs + 0x000U);
 	}
 
@@ -593,7 +613,7 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	bg_signal_vsync_fences(d, now_kt);
 	atomic_inc(&d->vsync_cnt);
 	wake_up_interruptible_all(&d->vsync_wq);
-	hrtimer_forward_now(t, ns_to_ktime(period_ns));
+	hrtimer_forward(t, now_kt, ns_to_ktime(period_ns));
 	return HRTIMER_RESTART;
 }
 
@@ -786,6 +806,8 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 	writel(hdr_pitch, ovl + BG_OVL_L0_HDR_PITCH + l_off);
 	writel((u32)buf_phys, ovl + BG_OVL_L0_HDR_ADDR + l_off);
 	writel((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
+	if (!(readl(ovl + 0x004U) & BIT(1)))
+		writel(BIT(1), ovl + 0x004U);
 }
 
 static void bg_disp_init_zc(void)
@@ -1065,12 +1087,12 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return copy_to_user(uarg, &susp, sizeof(susp)) ? -EFAULT : 0;
 	}
 	case DISP_IOCTL_GET_VSYNC_FPS: {
-		unsigned int fps = 6000;
+		unsigned int fps = 9000;
 
 		return copy_to_user(uarg, &fps, sizeof(fps)) ? -EFAULT : 0;
 	}
 	case DISP_IOCTL_GET_SUPPORTED_FPS: {
-		unsigned int fps = 60;
+		unsigned int fps = 90;
 
 		return copy_to_user(uarg, &fps, sizeof(fps)) ? -EFAULT : 0;
 	}
@@ -1079,8 +1101,8 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 		memset(&mc, 0, sizeof(mc));
 		mc.config_num = 1;
-		mc.dyn_cfgs[0].vsyncFPS = 6000;
-		mc.dyn_cfgs[0].vact_timing_fps = 6000;
+		mc.dyn_cfgs[0].vsyncFPS = 9000;
+		mc.dyn_cfgs[0].vact_timing_fps = 9000;
 		mc.dyn_cfgs[0].width = BG_DISP_W;
 		mc.dyn_cfgs[0].height = BG_DISP_H;
 		return copy_to_user(uarg, &mc, sizeof(mc)) ? -EFAULT : 0;
@@ -1092,7 +1114,8 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		caps.output_mode = DISP_OUTPUT_CAP_DIRECT_LINK;
 		caps.output_pass = DISP_OUTPUT_CAP_SINGLE_PASS;
 		caps.max_layer_num = 4;
-		caps.disp_feature = DISP_FEATURE_HRT | DISP_FEATURE_FENCE_WAIT;
+		caps.disp_feature = DISP_FEATURE_HRT | DISP_FEATURE_FENCE_WAIT |
+				    DISP_FEATURE_DYNFPS;
 		caps.is_support_frame_cfg_ioctl = 1;
 		caps.is_output_rotated = 0;
 		caps.lcm_degree = 0;
@@ -1114,15 +1137,15 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		info.displayHeight = BG_DISP_H;
 		info.displayFormat = DISP_IF_FORMAT_RGB888;
 		info.displayMode = DISP_IF_MODE_VIDEO;
-		info.vsyncFPS = 6000;
-		/* Begonia 6.53" 1080x2340 panel: ~68 mm x 148 mm */
+		info.vsyncFPS = 9000;
+		/* RM6785 6.5" 1080x2400 panel: ~68 mm x 150 mm */
 		info.physicalWidth = 68;
-		info.physicalHeight = 148;
+		info.physicalHeight = 150;
 		info.physicalWidthUm = 68000;
-		info.physicalHeightUm = 148000;
-		info.density = 440;
+		info.physicalHeightUm = 150000;
+		info.density = 420;
 		info.isConnected = (DISP_SESSION_TYPE(sid) == DISP_SESSION_PRIMARY) ? 1 : 0;
-		info.updateFPS = 6000;
+		info.updateFPS = 9000;
 		info.is_updateFPS_stable = 1;
 		return copy_to_user(uarg, &info, sizeof(info)) ? -EFAULT : 0;
 	}
@@ -1139,7 +1162,7 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -ERESTARTSYS;
 		vc.vsync_cnt = (unsigned int)atomic_read(&g_disp->vsync_cnt);
 		vc.vsync_ts = g_disp->vsync_ts ? g_disp->vsync_ts : ktime_get_ns();
-		vc.lcm_fps = 6000;
+		vc.lcm_fps = 9000;
 		return copy_to_user(uarg, &vc, sizeof(vc)) ? -EFAULT : 0;
 	}
 	case DISP_IOCTL_QUERY_VALID_LAYER: {
@@ -1445,7 +1468,7 @@ static const struct file_operations bg_disp_fops = {
 static void __init bg_disp_map_lk_scanout(struct bg_disp_state *d)
 {
 	/* Keep mediatek-drm owning OVL0/RDMA0/DSI0; frames blit to fb0. */
-	pr_info("using mediatek-drm fb0 backend (1080x2400@60Hz)\n");
+	pr_info("using mediatek-drm fb0 backend (1080x2400@90Hz)\n");
 }
 
 static int __init begonia_disp_init(void)
@@ -1490,7 +1513,7 @@ static int __init begonia_disp_init(void)
 	hrtimer_setup(&d->vsync_timer, bg_vsync_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	hrtimer_start(&d->vsync_timer, ns_to_ktime(BG_DISP_VSYNC_NS), HRTIMER_MODE_REL);
 
-	pr_info("registered /dev/%s (1080x2400@60Hz)\n", DISP_SESSION_DEVICE);
+	pr_info("registered /dev/%s (1080x2400@90Hz)\n", DISP_SESSION_DEVICE);
 	return 0;
 
 err_class:

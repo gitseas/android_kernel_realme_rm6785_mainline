@@ -583,7 +583,7 @@
 	};
 };
 
-&{/soc/pwrap@1000d000/pmic/gauge} {
+&{/soc/pwrap@1000d000/main_pmic/gauge} {
 	power-supplies = <&nashc_charger>;
 	/*
 	 * Do NOT attach pmic_adc 1 ("ntc"): on RMX3085 it reads raw=168 (~70 C),

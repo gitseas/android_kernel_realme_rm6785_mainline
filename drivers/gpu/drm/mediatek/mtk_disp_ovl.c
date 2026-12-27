@@ -209,10 +209,14 @@ void mtk_ovl_enable_vblank(struct device *dev)
 	writel_relaxed(OVL_FME_CPL_INT, ovl->regs + DISP_REG_OVL_INTEN);
 }
 
+extern bool rm6785_disp_owns_ovl0(void);
+
 void mtk_ovl_disable_vblank(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (rm6785_disp_owns_ovl0())
+		return;
 	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_INTEN);
 }
 
@@ -390,8 +394,6 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 	mtk_ddp_write_mask(cmdq_pkt, BIT(idx), &ovl->cmdq_reg, ovl->regs,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
 }
-
-extern bool rm6785_disp_owns_ovl0(void);
 
 void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
 		       struct cmdq_pkt *cmdq_pkt)
