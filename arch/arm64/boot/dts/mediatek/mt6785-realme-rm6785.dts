@@ -685,6 +685,37 @@
 		};
 	};
 
+	fpc_reset_default: fpc-reset-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO105__FUNC_GPIO105>;
+			output-low;
+		};
+	};
+
+	fpc_irq_default: fpc-irq-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO75__FUNC_GPIO75>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	fpc_pwr_default: fpc-pwr-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO147__FUNC_GPIO147>;
+			bias-disable;
+			output-low;
+		};
+	};
+
+	fpc_id_default: fpc-id-default {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO106__FUNC_GPIO106>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
 	i2c5_pins: i2c5-pins {
 		pins-bus {
 			pinmux = <PINMUX_GPIO28__FUNC_SCL5>,
@@ -907,6 +938,19 @@
 		mediatek,platform = <&afe>;
 		aux-devs = <&spk_amp_58>, <&spk_amp_59>;
 	};
+
+	fpc_interrupt: fpc_interrupt {
+		compatible = "fpc,fpc_irq";
+		pinctrl-names = "default";
+		pinctrl-0 = <&fpc_reset_default>, <&fpc_irq_default>,
+			    <&fpc_pwr_default>, <&fpc_id_default>;
+		id-gpios = <&pio 106 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&pio 75 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 105 GPIO_ACTIVE_HIGH>;
+		vdd-en-gpios = <&pio 147 GPIO_ACTIVE_LOW>;
+		clocks = <&infracfg CLK_INFRA_SPI0>;
+		clock-names = "spi-clk";
+	};
 };
 
 &rm6785_i2c6 {
@@ -1103,7 +1147,6 @@
 	dsi0: legacy-display { };
 	dsi_te: dsi_te { };
 	flashlights_mt6360: flashlights_mt6360 { };
-	fpc_interrupt: fpc_interrupt { };
 	goodix_fp: goodix_fp { };
 	gpio: gpio { };
 	gpio_usage_mapping: gpio_usage_mapping { };
