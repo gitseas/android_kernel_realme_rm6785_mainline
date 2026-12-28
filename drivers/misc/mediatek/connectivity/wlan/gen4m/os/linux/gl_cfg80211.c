@@ -6541,11 +6541,16 @@ int mtk_cfg_add_key(struct wiphy *wiphy,
 		    int link_id,
 #endif
 		    u8 key_index,
-		    bool pairwise, const u8 *mac_addr,
+		    enum nl80211_key_type type,
+		    const u8 *mac_addr,
 		    struct key_params *params)
 {
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+
+	if (!pairwise && type != NL80211_KEYTYPE_GROUP)
+		return -EOPNOTSUPP;
 #if KERNEL_VERSION(6, 1, 0) <= CFG80211_VERSION_CODE
 	(void)link_id;	/* single-link device */
 #endif
@@ -6573,11 +6578,16 @@ int mtk_cfg_get_key(struct wiphy *wiphy,
 		    int link_id,
 #endif
 		    u8 key_index,
-		    bool pairwise, const u8 *mac_addr, void *cookie,
+		    enum nl80211_key_type type,
+		    const u8 *mac_addr, void *cookie,
 		    void (*callback)(void *cookie, struct key_params *))
 {
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+
+	if (!pairwise && type != NL80211_KEYTYPE_GROUP)
+		return -EOPNOTSUPP;
 #if KERNEL_VERSION(6, 1, 0) <= CFG80211_VERSION_CODE
 	(void)link_id;	/* single-link device */
 #endif
@@ -6604,10 +6614,15 @@ int mtk_cfg_del_key(struct wiphy *wiphy,
 		    int link_id,
 #endif
 		    u8 key_index,
-		    bool pairwise, const u8 *mac_addr)
+		    enum nl80211_key_type type,
+		    const u8 *mac_addr)
 {
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+
+	if (!pairwise && type != NL80211_KEYTYPE_GROUP)
+		return -EOPNOTSUPP;
 #if KERNEL_VERSION(6, 1, 0) <= CFG80211_VERSION_CODE
 	(void)link_id;	/* single-link device */
 #endif

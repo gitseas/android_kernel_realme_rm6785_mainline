@@ -507,7 +507,7 @@ static netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb,
 
 static int p2pSetMACAddress(IN struct net_device *prDev, void *addr);
 
-static int p2pDoIOCTL(struct net_device *prDev,
+static int __maybe_unused p2pDoIOCTL(struct net_device *prDev,
 		struct ifreq *prIFReq,
 		int i4Cmd);
 
@@ -587,7 +587,7 @@ const struct net_device_ops p2p_netdev_ops = {
 	.ndo_set_mac_address = p2pSetMACAddress,
 	.ndo_set_rx_mode = p2pSetMulticastList,
 	.ndo_get_stats = p2pGetStats,
-	.ndo_do_ioctl = p2pDoIOCTL,
+
 	.ndo_start_xmit = p2pHardStartXmit,
 	/* .ndo_select_queue       = p2pSelectQueue, */
 	.ndo_select_queue = wlanSelectQueue,
