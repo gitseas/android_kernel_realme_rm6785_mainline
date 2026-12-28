@@ -111,6 +111,7 @@ module_param(csi_port, int, 0644);
 
 /* Written by the sweep: the receiver the driver serves, and the parameter's own value. */
 struct mtk_seninf;
+static DEFINE_MUTEX(seninf_stream_lock);
 static struct mtk_seninf *seninf_sweep;
 static int sweep_state;
 
@@ -200,6 +201,8 @@ struct mtk_seninf {
 	 * sees an LP->HS transition - which is what every port measuring zero packets and zero
 	 * errors means. The upstream driver for this block family is phy-mtk-mipi-csi-0-5. */
 	struct phy *phy[3];
+	unsigned int powered;
+	int saved_switch;
 	phys_addr_t inst_pa;
 	/* The camsys gate window at 0x1a000000 (the device tree's clock-controller@1a000000): its
 	 * CG_CON word says which camera gates are open, which no clock API call shows. */
@@ -641,12 +644,12 @@ static const unsigned int mtk_seninf_sweep_lanes[] = { 1, 2, 3, 4 };
 static void mtk_seninf_sweep(void)
 {
 	unsigned int p, m, s, sels;
-	unsigned int live = (csi_port >= 0 && csi_port <= 2) ?
-		csi_port : seninf_sweep->cur_port;
+	unsigned int live;
 	int switch_keep = 0;
 
 	if (!seninf_sweep)
 		return;
+	live = seninf_sweep->cur_port;
 	if (!seninf_sweep->inst) {
 		dev_info(seninf_sweep->dev, "sweep: no stream is running, nothing to sweep\n");
 		return;
@@ -731,8 +734,11 @@ static int mtk_seninf_sweep_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (sweep_state)
+	if (sweep_state) {
+		mutex_lock(&seninf_stream_lock);
 		mtk_seninf_sweep();
+		mutex_unlock(&seninf_stream_lock);
+	}
 
 	return 0;
 }
@@ -976,7 +982,81 @@ static void mtk_seninf_upstream_bus(struct mtk_seninf *seninf, bool *cphy,
 	fwnode_handle_put(fwnode);
 }
 
-static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+static int mtk_seninf_power_port(struct mtk_seninf *seninf, unsigned int index,
+				 bool cphy, unsigned int lanes)
+{
+	int ret;
+
+	if (index >= ARRAY_SIZE(seninf->phy) || !seninf->phy[index])
+		return -ENODEV;
+	if (seninf->powered & BIT(index))
+		return -EBUSY;
+	if (!lanes || lanes > (cphy ? 3 : 4))
+		return -EINVAL;
+	/* The MT6785 combo PHY selects C-PHY from its OF specifier. */
+	if (!cphy) {
+		ret = phy_set_mode_ext(seninf->phy[index], PHY_MODE_MIPI_DPHY, lanes);
+		if (ret)
+			return ret;
+	}
+	ret = phy_power_on(seninf->phy[index]);
+	if (!ret)
+		seninf->powered |= BIT(index);
+	return ret;
+}
+
+static int mtk_seninf_switch(struct mtk_seninf *seninf, u32 level)
+{
+	int current_level, ret;
+
+	if (level > 1)
+		return -EINVAL;
+	current_level = gpiod_get_value_cansleep(seninf->mipi_sel);
+	if (current_level < 0)
+		return current_level;
+	if (current_level == (int)level)
+		return 0;
+
+	seninf->saved_switch = current_level;
+	ret = gpiod_set_value_cansleep(seninf->mipi_sel, level);
+	if (ret)
+		return ret;
+	ret = gpiod_get_value_cansleep(seninf->mipi_sel);
+	if (ret < 0)
+		return ret;
+	return ret == (int)level ? 0 : -EIO;
+}
+
+static int mtk_seninf_restore(struct mtk_seninf *seninf)
+{
+	int i, ret, first = 0;
+
+	if (seninf->saved_switch >= 0) {
+		ret = gpiod_set_value_cansleep(seninf->mipi_sel, seninf->saved_switch);
+		if (!ret) {
+			ret = gpiod_get_value_cansleep(seninf->mipi_sel);
+			if (ret >= 0)
+				ret = ret == seninf->saved_switch ? 0 : -EIO;
+		}
+		if (ret)
+			first = ret;
+		else
+			seninf->saved_switch = -1;
+	}
+
+	for (i = ARRAY_SIZE(seninf->phy) - 1; i >= 0; i--) {
+		if (!(seninf->powered & BIT(i)))
+			continue;
+		ret = phy_power_off(seninf->phy[i]);
+		if (!ret)
+			seninf->powered &= ~BIT(i);
+		else if (!first)
+			first = ret;
+	}
+	return first;
+}
+
+static int mtk_seninf_stream_locked(struct v4l2_subdev *sd, int enable)
 {
 	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
 	bool cphy = false;
@@ -992,7 +1072,9 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	else
 		cphy = seninf->cur_cphy;
 
-	if (csi_port >= 0 && csi_port <= 2)
+	if (!enable)
+		port = seninf->cur_port;
+	else if (csi_port >= 0 && csi_port <= 2)
 		port = csi_port;
 	else
 		port = cphy ? 0 : 2;
@@ -1001,7 +1083,9 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	phy_idx = csi_ports[port].phy_index;
 
 	/* The receiver may be forced independently of the analogue port, for the cross sweep. */
-	if (rx_index >= 0 && rx_index <= 4)
+	if (!enable)
+		seninf_idx = seninf->cur_idx;
+	else if (rx_index >= 0 && rx_index <= 4)
 		seninf_idx = rx_index;
 	inst = seninf->base + 0x1000 * seninf_idx;
 
@@ -1027,21 +1111,12 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 
 		cancel_delayed_work_sync(&seninf->late_counters);
 		writel(0, inst + SENINF_CSI2_EN);
-		if (scan_ports) {
-			unsigned int i;
-
-			for (i = 0; i < ARRAY_SIZE(csi_ports); i++)
-				if (seninf->phy[csi_ports[i].phy_index] &&
-				    csi_ports[i].phy_index != phy_idx)
-					phy_power_off(seninf->phy[csi_ports[i].phy_index]);
-		}
-		if (seninf->phy[phy_idx])
-			phy_power_off(seninf->phy[phy_idx]);
-		pm_runtime_put_autosuspend(seninf->dev);
+		ret = mtk_seninf_restore(seninf);
 		dev_info(seninf->dev, "stream off: packet cnt %u, irq status 0x%08x\n",
 			 readl(inst + SENINF_CSI2_PACKET_CNT),
 			 readl(inst + SENINF_CSI2_IRQ_STATUS));
-		return 0;
+		pm_runtime_put_autosuspend(seninf->dev);
+		return ret;
 	}
 
 	/*
@@ -1199,17 +1274,9 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	}
 
 
-	/* The receiver's D-PHY first: without it no port can see anything on the wire. */
-	dev_info(seninf->dev, "analog port %d (%s), instance %d\n", port,
-		 seninf->phy[phy_idx] ? "present" : "absent", port + 1);
-	if (seninf->phy[phy_idx]) {
-		ret = phy_set_mode_ext(seninf->phy[phy_idx], PHY_MODE_MIPI_DPHY, 4);
-		dev_info(seninf->dev, "phy set mode: %d\n", ret);
-		{
-			ret = phy_power_on(seninf->phy[phy_idx]);
-			dev_info(seninf->dev, "csi rx phy %d on: %d\n", port, ret);
-		}
-	}
+	ret = mtk_seninf_power_port(seninf, phy_idx, cphy, lanes);
+	if (ret)
+		goto err_route;
 
 	/*
 	 * The receiver's own CSI-2 programming, exactly as the stock HAL does it for this SoC
@@ -1386,12 +1453,11 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			unsigned int ph = csi_ports[i].phy_index;
 			void __iomem *in = seninf->base + 0x1000 * idx;
 			u32 top = mtk_seninf_top_offset(i);
-			int ret2;
 
 			if (seninf->phy[ph] && ph != phy_idx) {
-				ret2 = phy_set_mode_ext(seninf->phy[ph], PHY_MODE_MIPI_DPHY, 4);
-				if (!ret2)
-					phy_power_on(seninf->phy[ph]);
+				ret = mtk_seninf_power_port(seninf, ph, ph == 0, ph ? 4 : 3);
+				if (ret)
+					goto err_route;
 			}
 			writel(0xf, in + 0x0a00);
 			writel(cphy ? ((readl(seninf->base + top) & ~0x1u) | 0x2u) :
@@ -1425,55 +1491,34 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		 readl(seninf->base + 0x0404), readl(seninf->base + 0x0408),
 		 readl(seninf->base + 0x0d00));
 
-	/* Drive board MIPI switch before the upstream sensor starts streaming. */
+	/* The two D-PHY sensors share a physical switch. */
 	{
 		struct media_pad *remote = mtk_seninf_upstream(seninf);
-
-		if (!IS_ERR(remote) && seninf->mipi_sel) {
-			struct v4l2_subdev *src =
-				media_entity_to_v4l2_subdev(remote->entity);
-			u32 level = 0;
-
-			if (src->dev && src->dev->of_node)
-				of_property_read_u32(src->dev->of_node, "mipi-sel-level",
-						     &level);
-			if (mipi_sel_force >= 0)
-				level = mipi_sel_force;
-
-			gpiod_set_value_cansleep(seninf->mipi_sel, level);
-			dev_info(seninf->dev, "mipi switch: %s -> %u, reads %d\n",
-				 src->name, level,
-				 gpiod_get_value_cansleep(seninf->mipi_sel));
-		}
-	}
-
-	/*
-	 * The receiver is programmed; now the sensor that feeds it has to transmit. Each entity in
-	 * the chain starts the one upstream of it, so the cascade stops at the sensor.
-	 */
-	{
-		struct media_pad *remote = mtk_seninf_upstream(seninf);
-		int src_ret;
+		struct v4l2_subdev *src;
 
 		if (IS_ERR(remote)) {
-			dev_err(seninf->dev, "no upstream sensor on the sink pad: %ld\n",
-				PTR_ERR(remote));
-			src_ret = PTR_ERR(remote);
-		} else {
-			struct v4l2_subdev *src =
-				media_entity_to_v4l2_subdev(remote->entity);
+			ret = PTR_ERR(remote);
+			goto err_route;
+		}
+		src = media_entity_to_v4l2_subdev(remote->entity);
+		if (!cphy && seninf->mipi_sel) {
+			u32 level;
 
-			src_ret = v4l2_subdev_call(src, video, s_stream, 1);
-			dev_info(seninf->dev, "s_stream upstream %s: %d\n", src->name,
-				 src_ret);
+			if (mipi_sel_force >= 0) {
+				level = mipi_sel_force;
+			} else {
+				ret = of_property_read_u32(src->dev->of_node, "mipi-sel-level",
+							   &level);
+				if (ret)
+					goto err_route;
+			}
+			ret = mtk_seninf_switch(seninf, level);
+			if (ret)
+				goto err_route;
 		}
-		if (src_ret) {
-			writel(0, inst + SENINF_CSI2_EN);
-			if (seninf->phy[phy_idx])
-				phy_power_off(seninf->phy[phy_idx]);
-			pm_runtime_put_autosuspend(seninf->dev);
-			return src_ret;
-		}
+		ret = v4l2_subdev_call(src, video, s_stream, 1);
+		if (ret)
+			goto err_route;
 	}
 
 	/*
@@ -1488,6 +1533,31 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	schedule_delayed_work(&seninf->late_counters, msecs_to_jiffies(500));
 
 	return 0;
+
+err_route:
+	writel(0, inst + SENINF_CSI2_EN);
+	if (mtk_seninf_restore(seninf))
+		dev_err(seninf->dev, "camera route rollback incomplete\n");
+	pm_runtime_put_autosuspend(seninf->dev);
+	return ret;
+}
+
+static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	int ret;
+
+	mutex_lock(&seninf_stream_lock);
+	if (enable) {
+		ret = mtk_seninf_restore(seninf);
+		if (ret)
+			goto out;
+	}
+	ret = mtk_seninf_stream_locked(sd, enable);
+	seninf_sweep = enable && !ret ? seninf : NULL;
+out:
+	mutex_unlock(&seninf_stream_lock);
+	return ret;
 }
 
 static const u32 mtk_seninf_mbus_codes[] = {
@@ -1700,10 +1770,8 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		static const char * const names[] = { "csi-rx0", "csi-rx1", "csi-rx2" };
 		struct phy *p = devm_phy_optional_get(dev, names[i]);
 
-		if (IS_ERR(p)) {
-			ret = PTR_ERR(p);
-			continue;
-		}
+		if (IS_ERR(p))
+			return dev_err_probe(dev, PTR_ERR(p), "CSI-2 RX PHY unavailable\n");
 		seninf->phy[i] = p;
 	}
 
@@ -1712,12 +1780,9 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		dev_info(dev, "port %u -> %s (receiver %u)\n", i,
 			 seninf->phy[i] ? dev_name(&seninf->phy[i]->dev) : "no phy",
 			 csi_ports[i].seninf_index + 1);
-	if (IS_ERR(seninf->phy))
-		return dev_err_probe(dev, PTR_ERR(seninf->phy),
-				     "failed to get the CSI-2 RX phy\n");
 
 	platform_set_drvdata(pdev, seninf);
-	seninf_sweep = seninf;
+	seninf->saved_switch = -1;
 	INIT_DELAYED_WORK(&seninf->late_counters, mtk_seninf_late_counters);
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
@@ -1779,7 +1844,13 @@ static void mtk_seninf_remove(struct platform_device *pdev)
 	struct mtk_seninf *seninf = platform_get_drvdata(pdev);
 
 	v4l2_async_unregister_subdev(&seninf->sd);
+	mutex_lock(&seninf_stream_lock);
+	if (seninf_sweep == seninf)
+		seninf_sweep = NULL;
 	cancel_delayed_work_sync(&seninf->late_counters);
+	if (mtk_seninf_restore(seninf))
+		dev_err(seninf->dev, "camera route cleanup incomplete\n");
+	mutex_unlock(&seninf_stream_lock);
 	debugfs_remove_recursive(seninf->debugfs);
 	media_entity_cleanup(&seninf->sd.entity);
 }

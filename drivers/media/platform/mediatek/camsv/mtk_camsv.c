@@ -369,7 +369,7 @@ static inline struct mtk_camsv *to_camsv(struct video_device *vdev)
 
 /* ---- register programming, cezanne map ---- */
 
-static void camsv_hw_reset(struct mtk_camsv *camsv)
+static int camsv_hw_reset(struct mtk_camsv *camsv)
 {
 	u32 val;
 	int i;
@@ -399,6 +399,7 @@ static void camsv_hw_reset(struct mtk_camsv *camsv)
 	dev_info(camsv->dev, "reset: SW_CTL 0x%08x (0x%08llx)\n",
 		 readl(camsv->base + CAMSV_SW_CTL),
 		 (unsigned long long)camsv->base_pa + CAMSV_SW_CTL);
+	return val == 0x3 ? 0 : -ETIMEDOUT;
 }
 
 
@@ -606,7 +607,9 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	camsv->err_count = 0;
 	camsv->err_status = 0;
 	camsv->cur_buf = NULL;
-	camsv_hw_reset(camsv);
+	ret = camsv_hw_reset(camsv);
+	if (ret)
+		goto err_clks;
 
 	/*
 	 * Start the chain from the source end: the receiver's s_stream() programs the CSI-2 side and
