@@ -64,6 +64,8 @@ struct ft3418_data {
 	struct touchscreen_properties prop;
 	/* ids reported down in the last frame, the vendor's data->touchs */
 	unsigned long tracked_ids;
+	unsigned long blocked_ids;
+	bool irq_stopped;
 };
 
 static int ft3418_reg_read(struct i2c_client *client, u8 reg, void *buf,
@@ -157,11 +159,32 @@ static int ft3418_read_id(struct ft3418_data *ts, u8 *id_hi, u8 *id_lo)
 	return -ENODEV;
 }
 
+/* The interrupt thread has been drained by disable_irq(). Do not resume
+ * a gesture that was already active at the sleep boundary.
+ */
+static void ft3418_release_contacts(struct ft3418_data *ts)
+{
+	struct input_dev *input = ts->input;
+	unsigned int id;
+
+	if (!ts->tracked_ids)
+		return;
+	ts->blocked_ids |= ts->tracked_ids;
+	for_each_set_bit(id, &ts->tracked_ids, FT3418_MAX_POINTS) {
+		input_mt_slot(input, id);
+		input_mt_report_slot_inactive(input);
+	}
+	ts->tracked_ids = 0;
+	input_report_key(input, BTN_TOUCH, 0);
+	input_mt_sync_frame(input);
+	input_sync(input);
+}
+
 static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 {
 	struct input_dev *input = ts->input;
 	unsigned int point_num = FT3418_POINT_NUM(buf);
-	unsigned long touchs = 0;
+	unsigned long touchs = 0, blocked = 0;
 	unsigned int i;
 
 	/*
@@ -206,17 +229,13 @@ static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 		if (!point_num && event != FT3418_EVENT_UP)
 			continue;
 
-		/*
-		 * A point outside the panel is a misparse, not a finger: the id or
-		 * event byte was taken from the wrong place, or a stale byte of a
-		 * shorter frame was read as a coordinate. Print the raw six bytes
-		 * once in a while so the frame that produces it can be decoded,
-		 * and keep it away from userspace.
-		 */
+		if (event == FT3418_EVENT_CONTACT && (ts->blocked_ids & BIT(id))) {
+			blocked |= BIT(id);
+			continue;
+		}
 		if (x > ts->prop.max_x || y > ts->prop.max_y) {
 			dev_warn_ratelimited(&ts->client->dev,
-					     "point out of range: id %u event %u x %u y %u, raw %6ph\n",
-					     id, event, x, y, p);
+					     "point outside panel, ignoring\n");
 			continue;
 		}
 
@@ -255,6 +274,7 @@ static void ft3418_report(struct ft3418_data *ts, const u8 *buf)
 		}
 	}
 	ts->tracked_ids = touchs;
+	ts->blocked_ids = blocked;
 
 	/*
 	 * And the button, as the vendor reports it after the release pass:
@@ -395,39 +415,64 @@ err_iovdd:
 	return error;
 }
 
+static void ft3418_quiesce(struct ft3418_data *ts)
+{
+	if (!ts->irq_stopped) {
+		disable_irq(ts->client->irq);
+		ts->irq_stopped = true;
+	}
+	ft3418_release_contacts(ts);
+}
+
 static void ft3418_remove(struct i2c_client *client)
 {
 	struct ft3418_data *ts = i2c_get_clientdata(client);
 
-	disable_irq(client->irq);
+	ft3418_quiesce(ts);
 	if (ts->vdd)
 		regulator_disable(ts->vdd);
 	if (ts->iovdd)
 		regulator_disable(ts->iovdd);
 }
 
+static int ft3418_restart(struct ft3418_data *ts)
+{
+	u8 id_hi, id_lo;
+	int ret;
+
+	if (!ts->irq_stopped)
+		return 0;
+	ft3418_reset(ts);
+	ret = ft3418_read_id(ts, &id_hi, &id_lo);
+	if (ret)
+		return ret;
+	ts->irq_stopped = false;
+	enable_irq(ts->client->irq);
+	return 0;
+}
+
 static int ft3418_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
+	struct ft3418_data *ts = i2c_get_clientdata(client);
+	int ret;
 
-	disable_irq(client->irq);
-	ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
-
-	return 0;
+	/* A previously failed recovery must not acquire another IRQ disable. */
+	if (ts->irq_stopped)
+		return -EIO;
+	ft3418_quiesce(ts);
+	ret = ft3418_reg_write(client, FT3418_REG_POWER_MODE, FT3418_POWER_SLEEP);
+	/* A failed bus write has unknown effect. PM may never call resume on a
+	 * device whose suspend failed, so try to restore it here.
+	 */
+	if (ret && ft3418_restart(ts))
+		dev_err(dev, "cannot recover after failed sleep command\n");
+	return ret;
 }
 
 static int ft3418_resume(struct device *dev)
 {
-	struct i2c_client *client = to_i2c_client(dev);
-	struct ft3418_data *ts = i2c_get_clientdata(client);
-	u8 id_hi, id_lo;
-
-	ft3418_reset(ts);
-	if (ft3418_read_id(ts, &id_hi, &id_lo))
-		dev_err(dev, "not answering after resume\n");
-	enable_irq(client->irq);
-
-	return 0;
+	return ft3418_restart(i2c_get_clientdata(to_i2c_client(dev)));
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ft3418_pm_ops, ft3418_suspend, ft3418_resume);
