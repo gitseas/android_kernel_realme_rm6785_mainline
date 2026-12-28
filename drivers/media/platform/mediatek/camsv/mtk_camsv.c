@@ -193,6 +193,7 @@ struct mtk_camsv {
 	struct list_head inflight;	/* given to the FBC, oldest first */
 	spinlock_t buf_lock;
 	bool streaming;
+	bool bad_frame;		/* error seen before the next completion */
 	bool latch_pending;		/* an address was written, the next SOF latches it */
 	u8 wcnt;			/* FBC_IMGO_CTL2[15:8], frames the DMA finished */
 	unsigned int skip, unwritten;
@@ -294,9 +295,9 @@ static unsigned int camsv_stride(u32 fourcc, u32 w)
 
 /*
  * Frame markers, as the next generation's driver does it (cezanne_camsv.c cam_mark_buf): a
- * pattern at the start of the first line and the end of the last one, written before the DMA gets
- * the buffer. A completion whose buffer still carries either was not (fully) written and goes back
- * to the engine instead of to the application.
+ * pattern on the first, middle and last lines, written before the DMA gets
+ * the buffer. A remaining marker rules out successful capture. The checks are samples, not
+ * proof of a write to every pixel.
  */
 #define CAMSV_MARK_BYTES		32
 
@@ -314,18 +315,28 @@ static unsigned int camsv_mark_last(struct mtk_camsv *camsv)
 	       camsv_line_bytes(fourcc, w) - CAMSV_MARK_BYTES;
 }
 
+static unsigned int camsv_mark_middle(struct mtk_camsv *camsv)
+{
+	struct v4l2_pix_format *pix = &camsv->cur_fmt.fmt.pix;
+
+	return camsv_stride(pix->pixelformat, pix->width) * (pix->height / 2);
+}
+
 static void camsv_mark_buf(struct mtk_camsv *camsv, struct camsv_buf *b)
 {
 	struct vb2_buffer *vb = &b->vb.vb2_buf;
 	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
 	unsigned int last = camsv_mark_last(camsv);
+	unsigned int middle = camsv_mark_middle(camsv);
 
 	if (!b->va)
 		return;
 	memcpy(b->va, camsv_mark, CAMSV_MARK_BYTES);
 	memcpy(b->va + last, camsv_mark, CAMSV_MARK_BYTES);
+	memcpy(b->va + middle, camsv_mark, CAMSV_MARK_BYTES);
 	dma_sync_single_range_for_device(camsv->dev, dma, 0, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
 	dma_sync_single_range_for_device(camsv->dev, dma, last, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
+	dma_sync_single_range_for_device(camsv->dev, dma, middle, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
 }
 
 static bool camsv_buf_written(struct mtk_camsv *camsv, struct camsv_buf *b)
@@ -333,12 +344,15 @@ static bool camsv_buf_written(struct mtk_camsv *camsv, struct camsv_buf *b)
 	struct vb2_buffer *vb = &b->vb.vb2_buf;
 	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
 	unsigned int last = camsv_mark_last(camsv);
+	unsigned int middle = camsv_mark_middle(camsv);
 
 	if (!b->va)
-		return true;
+		return false;
 	dma_sync_single_range_for_cpu(camsv->dev, dma, 0, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
 	dma_sync_single_range_for_cpu(camsv->dev, dma, last, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
+	dma_sync_single_range_for_cpu(camsv->dev, dma, middle, CAMSV_MARK_BYTES, DMA_FROM_DEVICE);
 	return memcmp(b->va, camsv_mark, CAMSV_MARK_BYTES) &&
+	       memcmp(b->va + middle, camsv_mark, CAMSV_MARK_BYTES) &&
 	       memcmp(b->va + last, camsv_mark, CAMSV_MARK_BYTES);
 }
 
@@ -459,6 +473,7 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h, bo
 	spin_lock_irq(&camsv->buf_lock);
 	camsv->wcnt = readl(sv + CAMSV_FBC_IMGO_CTL2) >> 8;
 	camsv->latch_pending = false;
+	camsv->bad_frame = false;
 	camsv->streaming = true;
 	camsv_program_next(camsv);
 	spin_unlock_irq(&camsv->buf_lock);
@@ -515,6 +530,8 @@ static int camsv_buf_prepare(struct vb2_buffer *vb)
 
 	vb2_set_plane_payload(vb, 0, size);
 	to_camsv_buf(to_vb2_v4l2_buffer(vb))->va = vb2_plane_vaddr(vb, 0);
+	if (!to_camsv_buf(to_vb2_v4l2_buffer(vb))->va)
+		return -EFAULT;
 	camsv_mark_buf(camsv, to_camsv_buf(to_vb2_v4l2_buffer(vb)));
 
 	return 0;
@@ -657,6 +674,10 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 
 	struct camsv_buf *b, *tmp;
 
+	spin_lock_irq(&camsv->buf_lock);
+	camsv->streaming = false;
+	spin_unlock_irq(&camsv->buf_lock);
+
 	{
 		struct media_pad *remote =
 			media_pad_remote_pad_unique(&camsv->subdev.entity.pads[0]);
@@ -667,6 +688,12 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	}
 
 	camsv_hw_stop(camsv);
+	synchronize_irq(camsv->irq);
+	dev_info(camsv->dev, "stream off, %u frames (%u unwritten), %u interrupts, %u SOF, %u errors (status 0x%08x, all seen 0x%08x), TG 0x%08x, FBC 0x%08x/0x%08x\n",
+		 camsv->sequence, camsv->unwritten, camsv->irq_count, camsv->sof_count, camsv->err_count,
+		 camsv->err_status, camsv->status_seen, readl(camsv->base + CAMSV_TG_INTER_ST),
+		 readl(camsv->base + CAMSV_FBC_IMGO_CTL1), readl(camsv->base + CAMSV_FBC_IMGO_CTL2));
+
 	if (camsv->gals_clk)
 		clk_disable_unprepare(camsv->gals_clk);
 	if (camsv->tg_clk)
@@ -681,7 +708,6 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	 * returns the same buffer for ever, which is what made a killed stream spin in the kernel).
 	 */
 	spin_lock_irq(&camsv->buf_lock);
-	camsv->streaming = false;
 	list_splice_tail_init(&camsv->inflight, &camsv->bufs);
 	list_for_each_entry_safe(b, tmp, &camsv->bufs, list) {
 		list_del(&b->list);
@@ -689,10 +715,6 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	}
 	spin_unlock_irq(&camsv->buf_lock);
 
-	dev_info(camsv->dev, "stream off, %u frames (%u unwritten), %u interrupts, %u SOF, %u errors (status 0x%08x, all seen 0x%08x), TG 0x%08x, FBC 0x%08x/0x%08x\n",
-		 camsv->sequence, camsv->unwritten, camsv->irq_count, camsv->sof_count, camsv->err_count,
-		 camsv->err_status, camsv->status_seen, readl(camsv->base + CAMSV_TG_INTER_ST),
-		 readl(camsv->base + CAMSV_FBC_IMGO_CTL1), readl(camsv->base + CAMSV_FBC_IMGO_CTL2));
 
 	pm_runtime_put_autosuspend(camsv->dev);
 }
@@ -917,10 +939,14 @@ static irqreturn_t mtk_camsv_irq(int irq, void *data)
 	if (!status)
 		return IRQ_NONE;
 
+	spin_lock(&camsv->buf_lock);
+	if (!camsv->streaming)
+		goto out;
 	camsv->status_seen |= status;
 	if (status & CAMSV_INT_SOF)
 		camsv->sof_count++;
 	if (status & CAMSV_INT_ERRS) {
+		camsv->bad_frame = true;
 		camsv->err_count++;
 		camsv->err_status |= status;
 		if (camsv->err_count == CAMSV_ERR_STORM) {
@@ -929,6 +955,7 @@ static irqreturn_t mtk_camsv_irq(int irq, void *data)
 			dev_warn(camsv->dev, "error interrupts masked after %u (0x%08x), %u frames, IMGO_ERR_STAT 0x%08x\n",
 				 camsv->err_count, camsv->err_status, camsv->sequence,
 				 readl(camsv->base + CAMSV_IMGO_ERR_STAT));
+			goto lost;
 		}
 	}
 
@@ -937,7 +964,6 @@ static irqreturn_t mtk_camsv_irq(int irq, void *data)
 	 * Frames complete by the FBC write count, as in cezanne_camsv.c: comb48 measured CTL2 at
 	 * 0x101 (one frame written) with no pass1-done bit ever raised.
 	 */
-	spin_lock(&camsv->buf_lock);
 	if (status & CAMSV_INT_SOF)
 		camsv->latch_pending = false;
 	{
@@ -945,30 +971,46 @@ static irqreturn_t mtk_camsv_irq(int irq, void *data)
 		u8 n = wcnt - camsv->wcnt;
 
 		camsv->wcnt = wcnt;
-		while (n-- && !list_empty(&camsv->inflight)) {
+		/* A counter gap cannot be attributed to one known buffer.
+		 * Keep DMA-owned buffers until streamoff stops the engine.
+		 */
+		if (n > 1 || (n && list_empty(&camsv->inflight)))
+			goto lost;
+		if (n) {
 			struct camsv_buf *b = list_first_entry(&camsv->inflight, struct camsv_buf, list);
+			bool error = camsv->bad_frame;
 
-			/* the first completion after stream-on carries no image (cezanne) */
+			camsv->bad_frame = false;
 			if (camsv->skip) {
+				/* First completion after stream-on carries no image. */
 				camsv->skip--;
 				camsv_mark_buf(camsv, b);
 				list_move_tail(&b->list, &camsv->bufs);
-				continue;
+				goto next;
 			}
 			if (!camsv_buf_written(camsv, b)) {
 				camsv->unwritten++;
-				camsv_mark_buf(camsv, b);
-				list_move_tail(&b->list, &camsv->bufs);
-				continue;
+				error = true;
 			}
 			list_del(&b->list);
 			b->vb.vb2_buf.timestamp = ktime_get_ns();
 			b->vb.sequence = camsv->sequence++;
-			vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
+			if (error)
+				vb2_set_plane_payload(&b->vb.vb2_buf, 0, 0);
+			vb2_buffer_done(&b->vb.vb2_buf, error ? VB2_BUF_STATE_ERROR :
+					VB2_BUF_STATE_DONE);
 		}
 	}
+next:
 	camsv_program_next(camsv);
+out:
 	spin_unlock(&camsv->buf_lock);
+	return IRQ_HANDLED;
+
+lost:
+	camsv->streaming = false;
+	spin_unlock(&camsv->buf_lock);
+	vb2_queue_error(&camsv->queue);
 
 	return IRQ_HANDLED;
 }
