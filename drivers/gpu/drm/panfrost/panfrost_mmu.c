@@ -259,6 +259,22 @@ static int panfrost_mmu_cfg_init(struct panfrost_mmu *mmu,
 	}
 }
 
+/* The fault state belongs to the AS number, not the current context.
+ * Caller holds as_lock. Clear stale events before unmasking this AS.
+ */
+static bool panfrost_mmu_rearm(struct panfrost_device *pfdev, int as)
+{
+	u32 mask = BIT(as) | BIT(16 + as);
+
+	if (!(pfdev->as_faulty_mask & mask))
+		return false;
+
+	pfdev->as_faulty_mask &= ~mask;
+	mmu_write(pfdev, MMU_INT_CLEAR, mask);
+	mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+	return true;
+}
+
 int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 {
 	int as;
@@ -268,7 +284,6 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 	as = mmu->as;
 	if (as >= 0) {
 		int en = atomic_inc_return(&mmu->as_count);
-		u32 mask = BIT(as) | BIT(16 + as);
 
 		/*
 		 * AS can be retained by active jobs, up to two per job slot
@@ -279,16 +294,8 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 
-		if (pfdev->as_faulty_mask & mask) {
-			/* Unhandled pagefault on this AS, the MMU was
-			 * disabled. We need to re-enable the MMU after
-			 * clearing+unmasking the AS interrupts.
-			 */
-			pfdev->as_faulty_mask &= ~mask;
-			mmu_write(pfdev, MMU_INT_CLEAR, mask);
-			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+		if (panfrost_mmu_rearm(pfdev, as))
 			panfrost_mmu_enable(pfdev, mmu);
-		}
 
 		goto out;
 	}
@@ -324,6 +331,7 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		"Assigned AS%d to mmu %p, alloc_mask=%lx",
 		as, mmu, pfdev->as_alloc_mask);
 
+	panfrost_mmu_rearm(pfdev, as);
 	panfrost_mmu_enable(pfdev, mmu);
 
 out:
