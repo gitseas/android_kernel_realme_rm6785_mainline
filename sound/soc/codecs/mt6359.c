@@ -367,40 +367,34 @@ static bool is_valid_hp_pga_idx(int reg_idx)
 	       reg_idx == DL_GAIN_N_40DB;
 }
 
-static void headset_volume_ramp(struct mt6359_priv *priv,
-				int from, int to)
+static int headset_volume_ramp(struct mt6359_priv *priv, int target_l, int target_r)
 {
-	int offset = 0, count = 1, reg_idx;
+	unsigned int reg;
+	int left, right, ret;
 
-	if (!is_valid_hp_pga_idx(from) || !is_valid_hp_pga_idx(to)) {
-		dev_warn(priv->dev, "%s(), volume index is not valid, from %d, to %d\n",
-			 __func__, from, to);
-		return;
+	if (!is_valid_hp_pga_idx(target_l) || !is_valid_hp_pga_idx(target_r))
+		return -EINVAL;
+	ret = regmap_read(priv->regmap, MT6359_ZCD_CON2, &reg);
+	if (ret)
+		return ret;
+	left = (reg >> RG_AUDHPLGAIN_SFT) & RG_AUDHPLGAIN_MASK;
+	right = (reg >> RG_AUDHPRGAIN_SFT) & RG_AUDHPRGAIN_MASK;
+
+	/* Stop each channel at its own gain, even if the other is louder. */
+	while (left != target_l || right != target_r) {
+		if (left != target_l)
+			left += left < target_l ? 1 : -1;
+		if (right != target_r)
+			right += right < target_r ? 1 : -1;
+		ret = regmap_update_bits(priv->regmap, MT6359_ZCD_CON2,
+					 DL_GAIN_REG_MASK,
+					 left | (right << RG_AUDHPRGAIN_SFT));
+		if (ret)
+			return ret;
+		usleep_range(600, 650);
 	}
 
-	dev_dbg(priv->dev, "%s(), from %d, to %d\n", __func__, from, to);
-
-	if (to > from)
-		offset = to - from;
-	else
-		offset = from - to;
-
-	while (offset > 0) {
-		if (to > from)
-			reg_idx = from + count;
-		else
-			reg_idx = from - count;
-
-		if (is_valid_hp_pga_idx(reg_idx)) {
-			regmap_update_bits(priv->regmap,
-					   MT6359_ZCD_CON2,
-					   DL_GAIN_REG_MASK,
-					   (reg_idx << 7) | reg_idx);
-			usleep_range(600, 650);
-		}
-		offset--;
-		count++;
-	}
+	return 0;
 }
 
 static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
@@ -903,8 +897,20 @@ static int mt_sgen_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
-static void mtk_hp_enable(struct mt6359_priv *priv)
+static int mtk_hp_disable(struct mt6359_priv *priv, bool dac_on);
+
+static int mtk_hp_enable(struct mt6359_priv *priv)
 {
+	unsigned int reg;
+	int ret;
+
+	/* HP_MUTE reports errors, but DAPM may still call this event. */
+	ret = regmap_read(priv->regmap, MT6359_ZCD_CON2, &reg);
+	if (ret)
+		return ret;
+	if ((reg & DL_GAIN_REG_MASK) != DL_GAIN_N_22DB_REG)
+		return -EIO;
+
 	zcd_enable(priv, true, DEVICE_HP);
 
 	if (priv->hp_hifi_mode) {
@@ -984,9 +990,13 @@ static void mtk_hp_enable(struct mt6359_priv *priv)
 	regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON1, 0x77cf);
 
 	/* apply volume setting */
-	headset_volume_ramp(priv,
-			    DL_GAIN_N_22DB,
-			    priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL]);
+	ret = headset_volume_ramp(priv,
+				  priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL],
+				  priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR]);
+	if (ret) {
+		mtk_hp_disable(priv, false);
+		return ret;
+	}
 
 	/* Disable HP aux output stage */
 	regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON1, 0x77c3);
@@ -1015,10 +1025,14 @@ static void mtk_hp_enable(struct mt6359_priv *priv)
 
 	/* Disable Pull-down HPL/R to AVSS28_AUD */
 	hp_pull_down(priv, false);
+
+	return 0;
 }
 
-static void mtk_hp_disable(struct mt6359_priv *priv)
+static int mtk_hp_disable(struct mt6359_priv *priv, bool dac_on)
 {
+	int ret;
+
 	/* Pull-down HPL/R to AVSS28_AUD */
 	hp_pull_down(priv, true);
 
@@ -1026,16 +1040,14 @@ static void mtk_hp_disable(struct mt6359_priv *priv)
 	regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON0,
 			   0x0f00, 0x0000);
 
-	/* Disable low-noise mode of DAC */
-	regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON9,
-			   0x0001, 0x0000);
-
-	/* Disable Audio DAC */
-	regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON0,
-			   0x000f, 0x0000);
-
-	/* Disable AUD_CLK */
-	mt6359_set_decoder_clk(priv, false);
+	/* A failed ramp reached neither the DAC nor its clock. */
+	if (dac_on) {
+		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON9,
+				   0x0001, 0x0000);
+		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON0,
+				   0x000f, 0x0000);
+		mt6359_set_decoder_clk(priv, false);
+	}
 
 	/* Short HP main output to HP aux output stage */
 	regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON1, 0x77c3);
@@ -1043,9 +1055,7 @@ static void mtk_hp_disable(struct mt6359_priv *priv)
 	regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON1, 0x77cf);
 
 	/* decrease HPL/R gain to normal gain step by step */
-	headset_volume_ramp(priv,
-			    priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL],
-			    DL_GAIN_N_22DB);
+	ret = headset_volume_ramp(priv, DL_GAIN_N_22DB, DL_GAIN_N_22DB);
 
 	/* Enable HP aux feedback loop */
 	regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON1, 0x77ff);
@@ -1092,6 +1102,8 @@ static void mtk_hp_disable(struct mt6359_priv *priv)
 			   0x3 << 2, 0x0);
 
 	zcd_enable(priv, false, DEVICE_HP);
+
+	return ret;
 }
 
 static int mt_hp_event(struct snd_soc_dapm_widget *w,
@@ -1102,20 +1114,27 @@ static int mt_hp_event(struct snd_soc_dapm_widget *w,
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 	unsigned int mux = snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]);
 	int device = DEVICE_HP;
+	int ret;
 
 	dev_dbg(priv->dev, "%s(), event 0x%x, dev_counter[DEV_HP] %d, mux %u\n",
 		__func__, event, priv->dev_counter[device], mux);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		if (mux == HP_MUX_HP) {
+			ret = mtk_hp_enable(priv);
+			if (ret)
+				return ret;
+		}
 		priv->dev_counter[device]++;
-		if (mux == HP_MUX_HP)
-			mtk_hp_enable(priv);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/* DAPM can send PRE_PMD after an unsuccessful PRE_PMU. */
+		if (!priv->dev_counter[device])
+			break;
 		priv->dev_counter[device]--;
 		if (mux == HP_MUX_HP)
-			mtk_hp_disable(priv);
+			return mtk_hp_disable(priv, true);
 		break;
 	default:
 		break;
@@ -1993,12 +2012,10 @@ static int mt_hp_mute_event(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		/* Set HPR/HPL gain to -22dB */
-		regmap_write(priv->regmap, MT6359_ZCD_CON2, DL_GAIN_N_22DB_REG);
-		break;
+		return regmap_write(priv->regmap, MT6359_ZCD_CON2, DL_GAIN_N_22DB_REG);
 	case SND_SOC_DAPM_POST_PMD:
 		/* Set HPL/HPR gain to mute */
-		regmap_write(priv->regmap, MT6359_ZCD_CON2, DL_GAIN_N_40DB_REG);
-		break;
+		return regmap_write(priv->regmap, MT6359_ZCD_CON2, DL_GAIN_N_40DB_REG);
 	default:
 		break;
 	}
