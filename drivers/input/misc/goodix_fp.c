@@ -28,6 +28,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
+#include <linux/pid.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
@@ -121,6 +122,10 @@ struct gf_dev {
 	struct regulator *vfp;
 	struct gpio_desc *reset;
 	struct cdev cdev;
+	struct device node;
+	bool published;
+	bool opened;
+	struct pid *client;
 	struct class *class;
 	dev_t devno;
 	struct sock *nl_sk;
@@ -132,7 +137,9 @@ struct gf_dev {
 	struct mutex lock;	/* serialises ioctls and the sysfs chip-id read */
 };
 
-static struct gf_dev *gf_global;	/* netlink input callback and sysfs */
+/* A single netlink route is shared by the event source and its client. */
+static DEFINE_SPINLOCK(gf_route_lock);
+static struct gf_dev *gf_global;
 
 /*
  * Reset pulse: the sensor's RESET line is active low at the pin (the DT declares
@@ -154,17 +161,21 @@ static void gf_reset(struct gf_dev *gf, unsigned int delay_ms)
  * AP must keep them on while the secure world talks to the sensor, exactly as
  * the vendor's gf_spi_clk_enable()/mt_spi_enable_master_clk() pair does.
  */
-static void gf_spi_clk(struct gf_dev *gf, bool on)
+static int gf_spi_clk(struct gf_dev *gf, bool on)
 {
 	struct device *ctrl = gf->spi->controller->dev.parent;
+	int ret;
 
 	if (on && !gf->clk_on) {
-		if (pm_runtime_resume_and_get(ctrl) == 0)
-			gf->clk_on = 1;
+		ret = pm_runtime_resume_and_get(ctrl);
+		if (ret < 0)
+			return ret;
+		gf->clk_on = 1;
 	} else if (!on && gf->clk_on) {
-		pm_runtime_put(ctrl);
 		gf->clk_on = 0;
+		pm_runtime_put(ctrl);
 	}
+	return 0;
 }
 
 static void gf_netlink_send(struct gf_dev *gf, u8 cmd)
@@ -188,14 +199,18 @@ static void gf_netlink_send(struct gf_dev *gf, u8 cmd)
 	netlink_unicast(gf->nl_sk, skb, pid, MSG_DONTWAIT);
 }
 
-/* the HAL registers its port id by sending any message to the route */
+/* Use the sending socket, never a destination supplied in the header. */
 static void gf_netlink_recv(struct sk_buff *skb)
 {
-	struct nlmsghdr *nlh = nlmsg_hdr(skb);
-	struct gf_dev *gf = READ_ONCE(gf_global);
+	struct gf_dev *gf;
 
-	if (gf && skb->len >= NLMSG_HDRLEN)
-		WRITE_ONCE(gf->nl_pid, nlh->nlmsg_pid);
+	if (!nlmsg_ok(nlmsg_hdr(skb), skb->len) || !NETLINK_CB(skb).portid)
+		return;
+	spin_lock(&gf_route_lock);
+	gf = gf_global;
+	if (gf && gf->client == task_tgid(current))
+		WRITE_ONCE(gf->nl_pid, NETLINK_CB(skb).portid);
+	spin_unlock(&gf_route_lock);
 }
 
 static irqreturn_t gf_irq(int irq, void *data)
@@ -207,15 +222,57 @@ static irqreturn_t gf_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void gf_irq_enable(struct gf_dev *gf, bool on)
+static int gf_irq_enable(struct gf_dev *gf, bool on)
 {
-	if (!gf->irq_requested || gf->irq_enabled == on)
-		return;
+	if (!gf->irq_requested)
+		return on ? -ENXIO : 0;
+	if (gf->irq_enabled == on)
+		return 0;
+	if (on && !READ_ONCE(gf->nl_pid))
+		return -ENOTCONN;
 	if (on)
 		enable_irq(gf->irq);
 	else
 		disable_irq(gf->irq);
 	gf->irq_enabled = on;
+	return 0;
+}
+
+static int gf_irq_init(struct gf_dev *gf)
+{
+	int ret;
+
+	if (gf->irq_requested)
+		return 0;
+	ret = request_threaded_irq(gf->irq, NULL, gf_irq,
+				   IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				   "goodix_fp_irq", gf);
+	if (ret)
+		return ret;
+	gf->irq_requested = true;
+	gf->irq_enabled = false;
+	spin_lock(&gf_route_lock);
+	gf->client = get_pid(task_tgid(current));
+	spin_unlock(&gf_route_lock);
+	return 0;
+}
+
+/* Called under the device mutex. Do not briefly re-arm a closing client. */
+static void gf_irq_exit(struct gf_dev *gf)
+{
+	struct pid *client;
+
+	if (!gf->irq_requested)
+		return;
+	gf_irq_enable(gf, false);
+	free_irq(gf->irq, gf);
+	gf->irq_requested = false;
+	spin_lock(&gf_route_lock);
+	client = gf->client;
+	gf->client = NULL;
+	WRITE_ONCE(gf->nl_pid, 0);
+	spin_unlock(&gf_route_lock);
+	put_pid(client);
 }
 
 static long gf_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
@@ -229,45 +286,36 @@ static long gf_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 
 	mutex_lock(&gf->lock);
+	if (!gf->published) {
+		mutex_unlock(&gf->lock);
+		return -ENODEV;
+	}
 	switch (cmd) {
 	case GF_IOC_INIT:
 		if (copy_to_user(uarg, &route, 1)) {
 			ret = -EFAULT;
 			break;
 		}
-		if (gf->irq_requested)
-			break;
-		ret = request_threaded_irq(gf->irq, NULL, gf_irq,
-					   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-					   "goodix_fp_irq", gf);
-		if (ret)
-			break;
-		gf->irq_requested = true;
-		gf->irq_enabled = true;
-		gf_irq_enable(gf, false);
+		ret = gf_irq_init(gf);
 		break;
 	case GF_IOC_EXIT:
-		if (gf->irq_requested) {
-			gf_irq_enable(gf, true);
-			free_irq(gf->irq, gf);
-			gf->irq_requested = false;
-			gf->irq_enabled = false;
-		}
+		gf_irq_exit(gf);
+		ret = gf_spi_clk(gf, false);
 		break;
 	case GF_IOC_RESET:
 		gf_reset(gf, 60);
 		break;
 	case GF_IOC_ENABLE_IRQ:
-		gf_irq_enable(gf, true);
+		ret = gf_irq_enable(gf, true);
 		break;
 	case GF_IOC_DISABLE_IRQ:
-		gf_irq_enable(gf, false);
+		ret = gf_irq_enable(gf, false);
 		break;
 	case GF_IOC_ENABLE_SPI_CLK:
-		gf_spi_clk(gf, true);
+		ret = gf_spi_clk(gf, true);
 		break;
 	case GF_IOC_DISABLE_SPI_CLK:
-		gf_spi_clk(gf, false);
+		ret = gf_spi_clk(gf, false);
 		break;
 	case GF_IOC_ENABLE_POWER:
 		/* the vendor driver only pulses reset here; VFP stays on */
@@ -275,6 +323,8 @@ static long gf_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		break;
 	case GF_IOC_DISABLE_POWER:
 	case GF_IOC_ENTER_SLEEP_MODE:
+		ret = -EOPNOTSUPP;
+		break;
 	case GF_IOC_INPUT_KEY_EVENT:
 	case GF_IOC_NAV_EVENT:
 	case GF_IOC_CHIP_INFO:
@@ -300,20 +350,39 @@ static long gf_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 static int gf_open(struct inode *inode, struct file *f)
 {
-	f->private_data = container_of(inode->i_cdev, struct gf_dev, cdev);
-	return nonseekable_open(inode, f);
+	struct gf_dev *gf = container_of(inode->i_cdev, struct gf_dev, cdev);
+	int ret;
+
+	mutex_lock(&gf->lock);
+	if (!gf->published)
+		ret = -ENODEV;
+	else if (gf->opened)
+		ret = -EBUSY;
+	else
+		ret = nonseekable_open(inode, f);
+	if (!ret) {
+		get_device(&gf->node);
+		gf->opened = true;
+		f->private_data = gf;
+	}
+	mutex_unlock(&gf->lock);
+	return ret;
 }
 
 static int gf_release(struct inode *inode, struct file *f)
 {
 	struct gf_dev *gf = f->private_data;
+	int ret = 0;
 
 	mutex_lock(&gf->lock);
-	gf_irq_enable(gf, false);
-	gf_spi_clk(gf, false);
-	WRITE_ONCE(gf->nl_pid, 0);
+	if (gf->published) {
+		gf_irq_exit(gf);
+		ret = gf_spi_clk(gf, false);
+	}
+	gf->opened = false;
 	mutex_unlock(&gf->lock);
-	return 0;
+	put_device(&gf->node);
+	return ret;
 }
 
 static const struct file_operations gf_fops = {
@@ -323,6 +392,95 @@ static const struct file_operations gf_fops = {
 	.unlocked_ioctl = gf_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
+
+static void gf_node_release(struct device *node)
+{
+	kfree(container_of(node, struct gf_dev, node));
+}
+
+static void gf_node_put(void *data)
+{
+	struct gf_dev *gf = data;
+
+	put_device(&gf->node);
+}
+
+static struct gf_dev *gf_alloc(struct device *parent)
+{
+	struct gf_dev *gf = kzalloc(sizeof(*gf), GFP_KERNEL);
+
+	if (!gf)
+		return NULL;
+	mutex_init(&gf->lock);
+	device_initialize(&gf->node);
+	gf->node.release = gf_node_release;
+	gf->node.parent = parent;
+	return gf;
+}
+
+static void gf_route_del(struct gf_dev *gf)
+{
+	spin_lock(&gf_route_lock);
+	gf_global = NULL;
+	spin_unlock(&gf_route_lock);
+	netlink_kernel_release(gf->nl_sk);
+}
+
+static int gf_publish(struct gf_dev *gf)
+{
+	struct netlink_kernel_cfg cfg = { .input = gf_netlink_recv };
+	int ret;
+
+	gf->nl_sk = netlink_kernel_create(&init_net, GF_NETLINK_ROUTE, &cfg);
+	if (!gf->nl_sk)
+		return -EBUSY;
+	spin_lock(&gf_route_lock);
+	gf_global = gf;
+	spin_unlock(&gf_route_lock);
+	ret = alloc_chrdev_region(&gf->devno, 0, 1, "goodix_fp");
+	if (ret)
+		goto err_nl;
+	gf->class = class_create("goodix_fp");
+	if (IS_ERR(gf->class)) {
+		ret = PTR_ERR(gf->class);
+		goto err_region;
+	}
+	gf->node.class = gf->class;
+	gf->node.devt = gf->devno;
+	ret = dev_set_name(&gf->node, "goodix_fp");
+	if (ret)
+		goto err_class;
+	cdev_init(&gf->cdev, &gf_fops);
+	gf->cdev.owner = THIS_MODULE;
+	ret = cdev_device_add(&gf->cdev, &gf->node);
+	if (ret)
+		goto err_class;
+
+	mutex_lock(&gf->lock);
+	gf->published = true;
+	mutex_unlock(&gf->lock);
+	return 0;
+err_class:
+	class_destroy(gf->class);
+err_region:
+	unregister_chrdev_region(gf->devno, 1);
+err_nl:
+	gf_route_del(gf);
+	return ret;
+}
+
+static void gf_unpublish(struct gf_dev *gf)
+{
+	mutex_lock(&gf->lock);
+	gf->published = false;
+	gf_irq_exit(gf);
+	gf_spi_clk(gf, false);
+	mutex_unlock(&gf->lock);
+	cdev_device_del(&gf->cdev, &gf->node);
+	class_destroy(gf->class);
+	unregister_chrdev_region(gf->devno, 1);
+	gf_route_del(gf);
+}
 
 /*
  * Chip id, read over the normal world SPI path exactly as the vendor's
@@ -373,7 +531,7 @@ static ssize_t chip_id_show(struct device *dev, struct device_attribute *a,
 	int ret;
 
 	mutex_lock(&gf->lock);
-	ret = gf_chip_id_read(gf, id);
+	ret = gf->opened ? -EBUSY : gf_chip_id_read(gf, id);
 	mutex_unlock(&gf->lock);
 	return ret ?: sysfs_emit(out, "%*phN\n", 4, id);
 }
@@ -381,24 +539,23 @@ static DEVICE_ATTR_RO(chip_id);
 
 static int gf_probe(struct spi_device *spi)
 {
-	struct netlink_kernel_cfg cfg = { .input = gf_netlink_recv };
 	struct device *dev = &spi->dev;
 	struct gf_dev *gf;
-	struct device *cdev;
 	u8 id[4] = { 0 };
 	int ret;
 
-	gf = devm_kzalloc(dev, sizeof(*gf), GFP_KERNEL);
+	gf = gf_alloc(dev);
 	if (!gf)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, gf_node_put, gf);
+	if (ret)
+		return ret;
 	gf->spi = spi;
-	mutex_init(&gf->lock);
 	spi_set_drvdata(spi, gf);
 
 	gf->irq = spi->irq;
 	if (gf->irq <= 0)
 		return dev_err_probe(dev, -ENXIO, "no interrupt\n");
-	irq_set_status_flags(gf->irq, IRQ_NOAUTOEN);
 
 	gf->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(gf->reset))
@@ -421,49 +578,21 @@ static int gf_probe(struct spi_device *spi)
 	else
 		dev_info(dev, "Goodix fingerprint sensor, chip id %*phN\n", 4, id);
 
-	gf->nl_sk = netlink_kernel_create(&init_net, GF_NETLINK_ROUTE, &cfg);
-	if (!gf->nl_sk) {
-		ret = -ENOMEM;
+	ret = device_init_wakeup(dev, true);
+	if (ret)
 		goto err_power;
-	}
-	WRITE_ONCE(gf_global, gf);
-
-	ret = alloc_chrdev_region(&gf->devno, 0, 1, "goodix_fp");
-	if (ret)
-		goto err_nl;
-	cdev_init(&gf->cdev, &gf_fops);
-	gf->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&gf->cdev, gf->devno, 1);
-	if (ret)
-		goto err_region;
-	gf->class = class_create("goodix_fp");
-	if (IS_ERR(gf->class)) {
-		ret = PTR_ERR(gf->class);
-		goto err_cdev;
-	}
-	cdev = device_create(gf->class, dev, gf->devno, gf, "goodix_fp");
-	if (IS_ERR(cdev)) {
-		ret = PTR_ERR(cdev);
-		goto err_class;
-	}
-	device_init_wakeup(dev, true);
 	ret = device_create_file(dev, &dev_attr_chip_id);
 	if (ret)
-		goto err_device;
-	return 0;
+		goto err_wake;
+	ret = gf_publish(gf);
+	if (!ret)
+		return 0;
 
-err_device:
-	device_destroy(gf->class, gf->devno);
-err_class:
-	class_destroy(gf->class);
-err_cdev:
-	cdev_del(&gf->cdev);
-err_region:
-	unregister_chrdev_region(gf->devno, 1);
-err_nl:
-	WRITE_ONCE(gf_global, NULL);
-	netlink_kernel_release(gf->nl_sk);
+	device_remove_file(dev, &dev_attr_chip_id);
+err_wake:
+	device_init_wakeup(dev, false);
 err_power:
+	gpiod_set_value_cansleep(gf->reset, 1);
 	regulator_disable(gf->vfp);
 	return ret;
 }
@@ -473,15 +602,8 @@ static void gf_remove(struct spi_device *spi)
 	struct gf_dev *gf = spi_get_drvdata(spi);
 
 	device_remove_file(&spi->dev, &dev_attr_chip_id);
-	device_destroy(gf->class, gf->devno);
-	class_destroy(gf->class);
-	cdev_del(&gf->cdev);
-	unregister_chrdev_region(gf->devno, 1);
-	if (gf->irq_requested)
-		free_irq(gf->irq, gf);
-	WRITE_ONCE(gf_global, NULL);
-	netlink_kernel_release(gf->nl_sk);
-	gf_spi_clk(gf, false);
+	gf_unpublish(gf);
+	device_init_wakeup(&spi->dev, false);
 	gpiod_set_value_cansleep(gf->reset, 1);
 	regulator_disable(gf->vfp);
 }
@@ -510,4 +632,5 @@ static struct spi_driver gf_driver = {
 module_spi_driver(gf_driver);
 
 MODULE_DESCRIPTION("Goodix side fingerprint sensor (TEE-driven) on the POCO M5s");
+MODULE_VERSION("2.0");
 MODULE_LICENSE("GPL");
