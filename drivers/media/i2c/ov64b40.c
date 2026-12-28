@@ -48,15 +48,16 @@
 #define OV64B40_REG_SOFTWARE_RST	CCI_REG8(0x0103)
 #define OV64B40_SOFTWARE_RST		0x01
 
-#define OV64B40_REG_EXPOSURE		CCI_REG16(0x3501)
-#define OV64B40_EXPOSURE_MIN		4
+#define OV64B40_REG_EXPOSURE		CCI_REG24(0x3500)
+#define OV64B40_EXPOSURE_MIN		16
+#define OV64B40_EXPOSURE_MARGIN		31
 
 #define OV64B40_REG_AGAIN		CCI_REG16(0x3508)
-#define OV64B40_AGAIN_MIN		1024
-#define OV64B40_AGAIN_MAX		(1024 * 16)
+#define OV64B40_AGAIN_MIN		0x0100
+#define OV64B40_AGAIN_MAX		0x0f80
 
 #define OV64B40_REG_VTS			CCI_REG16(0x380e)
-#define OV64B40_VTS_MAX			0xffff
+#define OV64B40_VTS_MAX			0xfffe
 
 #define OV64B40_REG_HTS			CCI_REG16(0x380c)
 
@@ -610,37 +611,61 @@ static int ov64b40_stop_streaming(struct ov64b40 *ov64b40)
 static int ov64b40_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct ov64b40 *ov64b40 = to_ov64b40(sd);
-	int ret;
+	struct v4l2_subdev_state *state;
+	int ret = 0;
 
-	if (enable == ov64b40->streaming)
-		return 0;
+	/* The active state shares the control handler's lock. */
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	if (!!enable == ov64b40->streaming)
+		goto out;
 
 	if (enable) {
 		ret = pm_runtime_resume_and_get(ov64b40->dev);
 		if (ret)
-			return ret;
+			goto out;
 		ret = ov64b40_start_streaming(ov64b40);
 		if (ret) {
 			pm_runtime_put(ov64b40->dev);
-			return ret;
+			goto out;
 		}
 	} else {
-		ov64b40_stop_streaming(ov64b40);
+		ret = ov64b40_stop_streaming(ov64b40);
 		pm_runtime_put(ov64b40->dev);
 	}
 
-	ov64b40->streaming = enable;
-	return 0;
+	ov64b40->streaming = !!enable;
+out:
+	v4l2_subdev_unlock_state(state);
+	return ret;
 }
 
 static int ov64b40_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ov64b40 *ov64b40 = container_of(ctrl->handler, struct ov64b40,
 					       ctrls);
+	struct v4l2_ctrl *exposure = ov64b40->exposure;
+	s64 old_max = 0, old_def = 0;
 	int ret;
 
-	if (!ov64b40->streaming)
+	/* Update dependent limits even while the powered-down sensor caches values. */
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		u32 max = (ov64b40->cur_mode->height + ctrl->val -
+			   OV64B40_EXPOSURE_MARGIN) & ~1U;
+
+		old_max = exposure->maximum;
+		old_def = exposure->default_value;
+		ret = __v4l2_ctrl_modify_range(exposure, OV64B40_EXPOSURE_MIN,
+					       max, 2, min_t(s64, old_def, max));
+		if (ret)
+			goto undo_range;
+	}
+
+	/* Handler setup runs after power-up but before MODE_STREAMING. */
+	ret = pm_runtime_get_if_active(ov64b40->dev);
+	if (!ret)
 		return 0;
+	if (ret < 0)
+		goto undo_range;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
@@ -651,23 +676,19 @@ static int ov64b40_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_AGAIN, ctrl->val,
 				NULL);
 		break;
-	case V4L2_CID_VBLANK: {
-		u32 exposure_max = ov64b40->cur_mode->height + ctrl->val - 8;
-
-		__v4l2_ctrl_modify_range(ov64b40->exposure, OV64B40_EXPOSURE_MIN,
-					 exposure_max, 1,
-					 min_t(u32, ov64b40->exposure->val,
-					       exposure_max));
+	case V4L2_CID_VBLANK:
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_VTS,
 				ctrl->val + ov64b40->cur_mode->height, NULL);
 		break;
-	}
 	default:
 		ret = -EINVAL;
 	}
+	pm_runtime_put(ov64b40->dev);
 
-	if (ret)
-		dev_err(ov64b40->dev, "control 0x%x: %d\n", ctrl->id, ret);
+undo_range:
+	if (ret && ctrl->id == V4L2_CID_VBLANK &&
+	    __v4l2_ctrl_modify_range(exposure, OV64B40_EXPOSURE_MIN, old_max, 2, old_def))
+		dev_err(ov64b40->dev, "could not restore the previous exposure range\n");
 	return ret;
 }
 
@@ -717,14 +738,14 @@ static int ov64b40_init_controls(struct ov64b40 *ov64b40)
 	ov64b40->vblank = v4l2_ctrl_new_std(handler, &ov64b40_ctrl_ops,
 					    V4L2_CID_VBLANK,
 					    mode->vts_min - mode->height,
-					    OV64B40_VTS_MAX - mode->height, 1,
+					    OV64B40_VTS_MAX - mode->height, 2,
 					    mode->vts_def - mode->height);
 
-	exposure_max = mode->vts_def - 8;
+	exposure_max = (mode->vts_def - OV64B40_EXPOSURE_MARGIN) & ~1U;
 	ov64b40->exposure = v4l2_ctrl_new_std(handler, &ov64b40_ctrl_ops,
 					      V4L2_CID_EXPOSURE,
 					      OV64B40_EXPOSURE_MIN, exposure_max,
-					      1, exposure_max);
+					      2, exposure_max);
 
 	v4l2_ctrl_new_std(handler, &ov64b40_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  OV64B40_AGAIN_MIN, OV64B40_AGAIN_MAX, 1,
@@ -757,8 +778,11 @@ static int ov64b40_init_state(struct v4l2_subdev *sd,
 
 	crop = v4l2_subdev_state_get_crop(state, 0);
 	if (crop) {
-		crop->width = ov64b40_modes[0].width;
-		crop->height = ov64b40_modes[0].height;
+		/* Full array before the capture mode's 2x2 binning. */
+		crop->left = 0;
+		crop->top = 0;
+		crop->width = 9248;
+		crop->height = 6944;
 	}
 	return 0;
 }
@@ -791,10 +815,16 @@ static int ov64b40_get_selection(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_selection *sel)
 {
-	if (sel->target != V4L2_SEL_TGT_CROP)
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+		return 0;
+	default:
 		return -EINVAL;
-	sel->r = *v4l2_subdev_state_get_crop(state, 0);
-	return 0;
+	}
 }
 
 static int ov64b40_set_pad_format(struct v4l2_subdev *sd,
