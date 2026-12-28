@@ -89,8 +89,11 @@ struct mtk_sh_config_cmd {
 #define MTK_SH_SET_DELAY_LEN	8
 /* SCP_sensorHub.h:338-346: { hdr, u8 flag, u8 reserve, u32 period, u32 timeout } */
 #define MTK_SH_BATCH_LEN	16
-/* SCP_sensorHub.h:351-361: { hdr, u32 base, u32 size, u64 ap_ts, u64 arch } */
-#define MTK_SH_SET_CONFIG_LEN	28
+/*
+ * SCP_sensorHub.h:342-351 (unpacked): { hdr, u32 base, u32 size, pad(4),
+ * u64 ap_ts, u64 arch } = 32 bytes on both ARM32 AAPCS and AArch64.
+ */
+#define MTK_SH_SET_CONFIG_LEN	32
 /*
  * SCP_sensorHub.h:381+: { hdr, u32 data[] }; the vendor's callers put the
  * CUST_ACTION_* value in data[0], so mtk_sh_encode_set_cust() writes @cust there
@@ -115,7 +118,10 @@ struct mtk_sh_config_cmd {
 #define MTK_SH_NOTIFY_INIT_DONE		0
 #define MTK_SH_NOTIFY_FIFO_FULL		1
 #define MTK_SH_NOTIFY_DIRECT_PUSH	4
-#define MTK_SH_NOTIFY_MIN_LEN		8
+/* SCP_sensorHub.h:495-510 (unpacked): pad(4) precedes currWp at offset 8. */
+#define MTK_SH_NOTIFY_HDR_LEN		4
+#define MTK_SH_NOTIFY_WP_OFFSET		8
+#define MTK_SH_NOTIFY_MIN_LEN		12
 #define MTK_SH_DATA_ACTION		0
 #define MTK_SH_FLUSH_ACTION		1
 

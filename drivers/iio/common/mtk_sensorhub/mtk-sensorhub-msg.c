@@ -149,8 +149,9 @@ int mtk_sh_encode_set_config(u8 *buf, size_t size, u8 sensor_type, u32 base,
 	buf[1] = MTK_SH_ACTION_SET_CONFIG;
 	put_unaligned_le32(base, buf + 4);
 	put_unaligned_le32(ring_size, buf + 8);
-	put_unaligned_le64(ap_ts, buf + 12);
-	put_unaligned_le64(arch_counter, buf + 20);
+	/* Bytes 12..15 remain zero alignment padding before 64-bit timestamps. */
+	put_unaligned_le64(ap_ts, buf + 16);
+	put_unaligned_le64(arch_counter, buf + 24);
 
 	return MTK_SH_SET_CONFIG_LEN;
 }
@@ -265,16 +266,25 @@ int mtk_sh_decode_notify(const u8 *buf, size_t len,
 	if (!buf || !notify)
 		return -EINVAL;
 
-	if (len < MTK_SH_NOTIFY_MIN_LEN)
+	if (len < MTK_SH_NOTIFY_HDR_LEN)
 		return -EBADMSG;
 
 	notify->sensor_type = buf[0];
 	notify->action = buf[1];
 	notify->event = buf[2];
-	notify->curr_wp = get_unaligned_le32(buf + 4);
+	notify->curr_wp = 0;
 
 	if (notify->action != MTK_SH_ACTION_NOTIFY)
 		return -EBADMSG;
+
+	if (notify->event == MTK_SH_NOTIFY_DIRECT_PUSH ||
+	    notify->event == MTK_SH_NOTIFY_FIFO_FULL) {
+		if (len < MTK_SH_NOTIFY_MIN_LEN)
+			return -EBADMSG;
+		notify->curr_wp = get_unaligned_le32(buf + MTK_SH_NOTIFY_WP_OFFSET);
+	} else if (len >= MTK_SH_NOTIFY_MIN_LEN) {
+		notify->curr_wp = get_unaligned_le32(buf + MTK_SH_NOTIFY_WP_OFFSET);
+	}
 
 	return 0;
 }

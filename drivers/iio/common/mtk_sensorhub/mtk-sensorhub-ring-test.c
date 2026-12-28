@@ -185,12 +185,13 @@ static void mtk_sh_test_action_messages_layout(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, mtk_sh_encode_set_config(buf, sizeof(buf), 1,
 						       0x50000000, 0x100000,
 						       0x1122334455667788ULL,
-						       0x99aabbccddeeff00ULL), 28);
+						       0x99aabbccddeeff00ULL), 32);
 	KUNIT_EXPECT_EQ(test, buf[1], MTK_SH_ACTION_SET_CONFIG);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + 4), 0x50000000);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + 8), 0x100000);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + 12), 0x1122334455667788ULL);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + 20), 0x99aabbccddeeff00ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(buf + 12), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + 16), 0x1122334455667788ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(buf + 24), 0x99aabbccddeeff00ULL);
 
 	KUNIT_ASSERT_EQ(test, mtk_sh_encode_set_cust(buf, sizeof(buf), 4,
 						     MTK_SH_CUST_SET_CALI, cust, 2),
@@ -386,7 +387,7 @@ static void mtk_sh_test_chre_config_packet(struct kunit *test)
 static void mtk_sh_test_chre_ack_reply_decode(struct kunit *test)
 {
 	u8 pkt[32];
-	u8 notify_buf[24];
+	u8 notify_buf[32];
 	const u8 *payload;
 	struct mtk_sh_notify notify;
 	u8 reply_ok = 1;
@@ -435,8 +436,16 @@ static void mtk_sh_test_chre_ack_reply_decode(struct kunit *test)
 	memset(notify_buf, 0, sizeof(notify_buf));
 	notify_buf[0] = MTK_SH_TYPE_ACCEL;
 	notify_buf[1] = MTK_SH_ACTION_NOTIFY;
+	notify_buf[2] = MTK_SH_NOTIFY_INIT_DONE;
+	KUNIT_ASSERT_EQ(test, mtk_sh_decode_notify(notify_buf, 8, &notify), 0);
+	KUNIT_EXPECT_EQ(test, notify.curr_wp, 0U);
+
 	notify_buf[2] = MTK_SH_NOTIFY_DIRECT_PUSH;
-	put_unaligned_le32(88, notify_buf + 4);
+	/* Padding bytes 4..7 must be ignored; short batch notify must fail. */
+	put_unaligned_le32(0xdeadbeefU, notify_buf + 4);
+	KUNIT_EXPECT_EQ(test, mtk_sh_decode_notify(notify_buf, 8, &notify),
+			-EBADMSG);
+	put_unaligned_le32(88, notify_buf + 8);
 	KUNIT_ASSERT_EQ(test, mtk_sh_decode_notify(notify_buf,
 						   sizeof(notify_buf), &notify),
 			0);
