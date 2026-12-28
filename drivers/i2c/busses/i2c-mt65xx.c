@@ -1245,7 +1245,12 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
 
-	if (ret == 0) {
+	if (i2c->irq_stat & I2C_ARB_LOST) {
+		/* A completion or restart does not make a lost transaction valid. */
+		i2c->arbit_wait = true;
+		mtk_i2c_init_hw(i2c);
+		ret = -EAGAIN;
+	} else if (ret == 0) {
 		i2c->arbit_wait = true;
 		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
 		i2c_dump_register(i2c);
@@ -1377,7 +1382,9 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
 	 */
 	i2c->irq_stat |= intr_stat;
 
-	if (i2c->ignore_restart_irq && (i2c->irq_stat & restart_flag)) {
+	/* HS controller codes are not acknowledged, but can lose arbitration. */
+	if (i2c->ignore_restart_irq && (i2c->irq_stat & restart_flag) &&
+	    !(i2c->irq_stat & I2C_ARB_LOST)) {
 		i2c->ignore_restart_irq = false;
 		i2c->irq_stat = 0;
 		mtk_i2c_writew(i2c, I2C_RS_MUL_CNFG | I2C_RS_MUL_TRIG |
