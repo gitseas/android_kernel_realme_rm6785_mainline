@@ -1363,6 +1363,8 @@ struct pwrap_slv_type {
 	u32 caps;
 };
 
+#define MT6785_PMIC_ACC_VIO_INFO_0	0xf44
+
 struct pmic_wrapper {
 	struct device *dev;
 	void __iomem *base;
@@ -1373,6 +1375,7 @@ struct pmic_wrapper {
 
 	struct reset_control *rstc_bridge;
 	void __iomem *bridge_base;
+	void __iomem *mt6785_vio;
 };
 
 struct pmic_wrapper_type {
@@ -2194,9 +2197,21 @@ static irqreturn_t pwrap_interrupt(int irqno, void *dev_id)
 	pwrap_writel(wrp, 0xffffffff, PWRAP_INT_CLR);
 
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN)) {
+		int marker = -1;
+
 		rdata = pwrap_readl(wrp, PWRAP_INT1_FLG);
+		/* MT6785 Android checks this flag on an access fault. Sample
+		 * before acknowledgement, and never print the transaction data.
+		 */
+		if (wrp->master->type == PWRAP_MT6785 && wrp->mt6785_vio &&
+		    (rdata & GENMASK(12, 11)))
+			marker = !!(readl(wrp->mt6785_vio) & BIT(29));
+
 		dev_err(wrp->dev, "unexpected interrupt int1=0x%x\n", rdata);
 		pwrap_writel(wrp, 0xffffffff, PWRAP_INT1_CLR);
+		if (marker >= 0)
+			dev_err_ratelimited(wrp->dev, "mt6785 PMIC access marker=%d\n",
+					    marker);
 	}
 
 	return IRQ_HANDLED;
@@ -2553,6 +2568,14 @@ static int pwrap_probe(struct platform_device *pdev)
 	wrp->base = devm_platform_ioremap_resource_byname(pdev, "pwrap");
 	if (IS_ERR(wrp->base))
 		return PTR_ERR(wrp->base);
+
+	if (wrp->master->type == PWRAP_MT6785) {
+		struct resource *mem;
+
+		mem = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pwrap");
+		if (mem && resource_size(mem) >= MT6785_PMIC_ACC_VIO_INFO_0 + sizeof(u32))
+			wrp->mt6785_vio = wrp->base + MT6785_PMIC_ACC_VIO_INFO_0;
+	}
 
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_RESET)) {
 		wrp->rstc = devm_reset_control_get(wrp->dev, "pwrap");
