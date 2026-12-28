@@ -57,6 +57,9 @@ const N_VOLTAGES: u32 = 256;
 struct EnableState {
     en_gpio: kernel::gpio::OptionalDesc,
     active_mask: u8,
+    // A transfer can report failure after the chip accepted the write.
+    // Keep the previous enable bits until a read-back confirms recovery.
+    pending: Option<u8>,
 }
 
 /// One output of the chip.
@@ -131,11 +134,51 @@ impl<'a, const IDX: usize> Ldo<'a, IDX> {
     fn write(&self, reg: u8, value: u8) -> Result {
         self.client.smbus_io().try_write8(value, reg as usize)
     }
+
+    fn restore_enable(&self, st: &mut EnableState) -> Result {
+        let Some(previous) = st.pending else {
+            return Ok(());
+        };
+        let now = self.read(REG_ENABLE)?;
+        if (now ^ previous) & 0x0f != 0 {
+            // Only bits 0..3 belong to the four outputs covered by this lock.
+            self.write(REG_ENABLE, (now & !0x0f) | (previous & 0x0f))?;
+            if (self.read(REG_ENABLE)? ^ previous) & 0x0f != 0 {
+                return Err(EIO);
+            }
+        }
+        st.pending = None;
+        Ok(())
+    }
+
+    fn switch_enable(&self, st: &mut EnableState, enable: bool) -> Result {
+        self.restore_enable(st)?;
+        let before = self.read(REG_ENABLE)?;
+        let mask = 1u8 << IDX;
+        let target = if enable { before | mask } else { before & !mask };
+        st.pending = Some(before);
+        let result = self
+            .write(REG_ENABLE, target)
+            .and_then(|()| self.read(REG_ENABLE))
+            .and_then(|after| {
+                if (after ^ target) & 0x0f != 0 {
+                    return Err(EIO);
+                }
+                Ok(())
+            });
+        if let Err(e) = result {
+            if self.restore_enable(st).is_err() {
+                dev_err!(self.client.as_ref(), "rail {}: recovery pending\n", IDX);
+            }
+            return Err(e);
+        }
+        st.pending = None;
+        Ok(())
+    }
 }
 
 impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
     fn enable(data: &Self) -> Result {
-        let mask = 1u8 << IDX;
         let mut st = data.state.lock();
         let was_off = st.active_mask == 0;
         if was_off {
@@ -143,71 +186,33 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
             fsleep(Delta::from_millis(1));
         }
 
-        let before = match data.read(REG_ENABLE) {
-            Ok(v) => v,
-            Err(e) => {
-                if was_off {
-                    st.en_gpio.set_value_cansleep(false);
-                }
-                return Err(e);
-            }
-        };
-        let ret = data.write(REG_ENABLE, before | mask);
-        if ret.is_err() {
+        if let Err(e) = data.switch_enable(&mut st, true) {
             if was_off {
                 st.en_gpio.set_value_cansleep(false);
             }
-            return ret;
+            return Err(e);
         }
-        let after = data.read(REG_ENABLE)?;
-        dev_dbg!(data.client.as_ref(), "rail {} enable: {:#04x} -> {:#04x}, readback {:#04x}\n",
-                 IDX, before, before | mask, after);
-
-        if (after & mask) == 0 {
-            if was_off {
-                st.en_gpio.set_value_cansleep(false);
-            }
-            dev_err!(data.client.as_ref(), "rail {} enable did not stick: wrote {:#04x}, read {:#04x}\n",
-                     IDX, before | mask, after);
-            return Err(EIO);
-        }
-
-        st.active_mask |= mask;
+        st.active_mask |= 1u8 << IDX;
         Ok(())
     }
 
     fn disable(data: &Self) -> Result {
-        let mask = 1u8 << IDX;
         let mut st = data.state.lock();
-        let before = data.read(REG_ENABLE)?;
-        data.write(REG_ENABLE, before & !mask)?;
-        let after = data.read(REG_ENABLE)?;
-
-        dev_dbg!(data.client.as_ref(), "rail {} disable: {:#04x} -> {:#04x}, readback {:#04x}\n",
-                 IDX, before, before & !mask, after);
-
-        if (after & mask) != 0 {
-            dev_err!(data.client.as_ref(), "rail {} disable did not stick: wrote {:#04x}, read {:#04x}\n",
-                     IDX, before & !mask, after);
-            return Err(EIO);
-        }
-
-        st.active_mask &= !mask;
+        data.switch_enable(&mut st, false)?;
+        st.active_mask &= !(1u8 << IDX);
         if st.active_mask == 0 {
             fsleep(Delta::from_millis(1));
             st.en_gpio.set_value_cansleep(false);
         }
-
         Ok(())
     }
 
     fn is_enabled(data: &Self) -> Result<bool> {
-        let _st = data.state.lock();
+        let mut st = data.state.lock();
+        data.restore_enable(&mut st)?;
         let reg = data.read(REG_ENABLE)?;
         let on = (reg & (1u8 << IDX)) != 0;
-
-        dev_dbg!(data.client.as_ref(), "rail {} is_enabled: reg {:#04x} -> {}\n", IDX, reg, on);
-
+        dev_dbg!(data.client.as_ref(), "rail {} is_enabled: {}\n", IDX, on);
         Ok(on)
     }
 
@@ -220,10 +225,14 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
             return Err(EINVAL);
         }
 
+        let mut st = data.state.lock();
+        data.restore_enable(&mut st)?;
         data.write(REG_VSET0 + IDX as u8, selector as u8)
     }
 
     fn get_voltage_sel(data: &Self) -> Result<u32> {
+        let mut st = data.state.lock();
+        data.restore_enable(&mut st)?;
         Ok(u32::from(data.read(REG_VSET0 + IDX as u8)?))
     }
 }
@@ -298,6 +307,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
             kernel::sync::new_mutex!(EnableState {
                 en_gpio,
                 active_mask: 0,
+                pending: None,
             }),
             GFP_KERNEL,
         )?;
