@@ -48,7 +48,8 @@ size_t mtk_sh_frame_size(u8 type)
 
 int mtk_sh_ring_valid(u32 rp, u32 wp, u32 size)
 {
-	if (!size)
+	if (!size || size % MTK_SH_DATA_UNIT_SIZE ||
+	    rp % MTK_SH_DATA_UNIT_SIZE || wp % MTK_SH_DATA_UNIT_SIZE)
 		return -EINVAL;
 	if (rp >= size || wp >= size)
 		return -EINVAL;
@@ -59,7 +60,7 @@ int mtk_sh_ring_valid(u32 rp, u32 wp, u32 size)
 int mtk_sh_next_frame(const u8 *buf, size_t buf_size, u32 pos,
 		      struct mtk_sh_frame *frame, u32 *next)
 {
-	const u8 *p = buf + pos;
+	const u8 *p;
 	size_t frame_size;
 	u8 type;
 
@@ -69,6 +70,7 @@ int mtk_sh_next_frame(const u8 *buf, size_t buf_size, u32 pos,
 	if (buf_size - pos < MTK_SH_DATA_UNIT_SIZE)
 		return -EBADMSG;
 
+	p = buf + pos;
 	if (p[0] == U8_MAX)
 		return -EBADMSG;
 

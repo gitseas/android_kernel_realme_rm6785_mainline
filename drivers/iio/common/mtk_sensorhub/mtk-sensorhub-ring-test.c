@@ -53,10 +53,13 @@ static void mtk_sh_test_frame_size(struct kunit *test)
 
 static void mtk_sh_test_ring_valid(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, FRAME_ACCEL * 2, 4096), 0);
-	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(4096, 0, 4096), -EINVAL);
-	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 4096, 4096), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 2 * MTK_SH_DATA_UNIT_SIZE, 4 * MTK_SH_DATA_UNIT_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(88, 0, 88), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 88, 88), -EINVAL);
 	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 0, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 1, 88), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(1, 0, 88), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mtk_sh_ring_valid(0, 0, 87), -EINVAL);
 }
 
 static void mtk_sh_test_frames_in_order(struct kunit *test)
@@ -206,16 +209,15 @@ static void mtk_sh_test_action_messages_layout(struct kunit *test)
  */
 static void mtk_sh_test_planted_wrong_layout(struct kunit *test)
 {
-	u8 good[16], planted[16];
+	static const u8 expected[] = { 1, 0, 0, 0, 1, 0, 0, 0 };
+	u8 good[MTK_SH_ACTIVATE_LEN], planted[12] = { 1 };
 
-	memset(planted, 0, sizeof(planted));
-	mtk_sh_encode_activate(good, sizeof(good), 1, true);
-	planted[0] = 1;
-	planted[1] = MTK_SH_ACTION_ACTIVATE;
+	KUNIT_ASSERT_EQ(test, mtk_sh_encode_activate(good, sizeof(good), 1, true),
+			(int)sizeof(expected));
 	put_unaligned_le32(1, planted + 8);
 
-	KUNIT_EXPECT_EQ(test, memcmp(good, planted, 8), 0);
-	KUNIT_EXPECT_NE(test, memcmp(good, planted, sizeof(good)), 0);
+	KUNIT_EXPECT_MEMEQ(test, good, expected, sizeof(expected));
+	KUNIT_EXPECT_NE(test, memcmp(good, planted, sizeof(expected)), 0);
 }
 
 /*

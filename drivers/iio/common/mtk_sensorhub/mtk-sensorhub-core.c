@@ -60,25 +60,35 @@ static void mtk_sh_note_first_frame(struct mtk_sh *sh, u8 type)
  * walk the frames there: the parser needs whole frames, and the ring can wrap,
  * so the copy is what makes the walk linear.
  */
-static void mtk_sh_drain(struct mtk_sh *sh)
+static void mtk_sh_drain(struct mtk_sh *sh, u32 wp)
 {
 	struct mtk_sh_ring __iomem *hdr = sh->ring;
 	u8 __iomem *data = sh->ring + sizeof(struct mtk_sh_ring);
 	struct mtk_sh_frame frame;
-	u32 rp, wp, size, next;
+	u32 rp, producer, size, next;
 	size_t len, pos = 0;
 	int ret;
 
 	mutex_lock(&sh->lock);
 
 	rp = readl(&hdr->rp);
-	wp = readl(&hdr->wp);
+	producer = readl(&hdr->wp);
 	size = readl(&hdr->size);
 
-	if (!size || size > sh->fifo_size || mtk_sh_ring_valid(rp, wp, size)) {
-		dev_warn_once(sh->dev, "firmware reported an unusable ring\n");
+	/*
+	 * The notification snapshots the end of its batch. A newer notification
+	 * can be pending when we read the header. Never consume that second
+	 * batch early or replay a stale notification behind the read pointer.
+	 */
+	if (size > sh->fifo_size || mtk_sh_ring_valid(rp, producer, size) ||
+	    mtk_sh_ring_valid(rp, wp, size)) {
+		sh->errors++;
+		dev_warn_ratelimited(sh->dev, "firmware reported an unusable ring\n");
 		goto out_unlock;
 	}
+	if (mtk_sh_ring_distance(rp, wp, size) >
+	    mtk_sh_ring_distance(rp, producer, size))
+		goto out_unlock;
 
 	if (wp > rp) {
 		len = wp - rp;
@@ -98,8 +108,13 @@ static void mtk_sh_drain(struct mtk_sh *sh)
 		ret = mtk_sh_next_frame(sh->buf, len, pos, &frame, &next);
 		if (ret) {
 			sh->errors++;
-			dev_warn_ratelimited(sh->dev,
-					     "dropping the ring at %zu (%d)\n",
+			/* Unknown handles still occupy one full data_unit_t. */
+			if (ret == -EBADMSG && len - pos >= MTK_SH_DATA_UNIT_SIZE) {
+				sh->unknown++;
+				pos += MTK_SH_DATA_UNIT_SIZE;
+				continue;
+			}
+			dev_warn_ratelimited(sh->dev, "invalid ring tail at %zu (%d)\n",
 					     pos, ret);
 			break;
 		}
@@ -143,7 +158,7 @@ static void mtk_sh_ipi_handler(void *data, unsigned int len, void *priv)
 		break;
 	case MTK_SH_NOTIFY_DIRECT_PUSH:
 	case MTK_SH_NOTIFY_FIFO_FULL:
-		mtk_sh_drain(sh);
+		mtk_sh_drain(sh, notify.curr_wp);
 		break;
 	default:
 		dev_dbg(sh->dev, "notify event %u wp %u\n",
@@ -262,34 +277,28 @@ static int mtk_sh_chre_write_locked(struct mtk_sh *sh, const u8 *pkt,
 			ret = -EBUSY;
 			continue;
 		}
-		if (reason == MTK_SH_CMD_WRITE) {
-			if (payload_len < 1 || !payload) {
-				dev_warn(sh->dev, "CHRE short write reply (seq=%u plen=%u)\n",
-					 rx_seq, payload_len);
-				return -EBADMSG;
-			}
-			return payload[0] == 1 ? 0 : -EIO;
-		}
-		if (reason != MTK_SH_CMD_ACK) {
-			dev_warn(sh->dev, "CHRE unexpected reply seq=%u reason=%#x plen=%u\n",
-				 rx_seq, reason, payload_len);
-			return -EPROTO;
-		}
-
-		if (!wait_for_completion_timeout(&sh->chre_rx_comp,
+		/* The hub may send WRITE directly, or ACK followed by WRITE. */
+		if (reason == MTK_SH_CMD_ACK) {
+			if (!wait_for_completion_timeout(&sh->chre_rx_comp,
 				msecs_to_jiffies(MTK_SH_CHRE_REPLY_TIMEOUT_MS)))
-			return -ETIMEDOUT;
+				return -ETIMEDOUT;
 
-		ret = mtk_sh_chre_read_and_ack(sh, rx_buf, sizeof(rx_buf),
-					       &rx_len);
-		if (ret)
-			return ret;
+			ret = mtk_sh_chre_read_and_ack(sh, rx_buf, sizeof(rx_buf),
+						       &rx_len);
+			if (ret)
+				return ret;
 
-		ret = mtk_sh_decode_chre_packet(rx_buf, rx_len, &rx_seq,
-						&reason, &payload, &payload_len);
-		if (ret)
-			return ret;
-		if (rx_seq != seq || payload_len < 1 || !payload)
+			ret = mtk_sh_decode_chre_packet(rx_buf, rx_len, &rx_seq,
+							&reason, &payload, &payload_len);
+			if (ret)
+				return ret;
+			if (rx_seq != seq)
+				return -EBADMSG;
+		}
+
+		if (reason != MTK_SH_CMD_WRITE)
+			return -EPROTO;
+		if (payload_len != 1 || !payload)
 			return -EBADMSG;
 
 		return payload[0] == 1 ? 0 : -EIO;
@@ -340,7 +349,7 @@ int mtk_sh_chre_config(struct mtk_sh *sh, u8 type, bool enable,
 
 	seq = ++sh->chre_seq;
 	len = mtk_sh_encode_chre_config(pkt, sizeof(pkt), seq, type, cmd,
-					enable ? period_ns : 0,
+					period_ns,
 					enable ? latency_ns : 0, 0);
 	if (len < 0) {
 		ret = len;
@@ -367,9 +376,9 @@ out_unlock:
 /*
  * Stage 1 sensorhub scope: ICM-40607 accelerometer and gyroscope.
  */
-static struct mtk_sh_sensor mtk_sh_sensors[] = {
-	{ "accel", MTK_SH_TYPE_ACCEL, 50 },
-	{ "gyro", MTK_SH_TYPE_GYRO, 50 },
+static const struct mtk_sh_sensor mtk_sh_sensors[] = {
+	{ "accel", MTK_SH_TYPE_ACCEL, 50000000 },
+	{ "gyro", MTK_SH_TYPE_GYRO, 50000000 },
 };
 
 static int mtk_sh_debugfs_show(struct seq_file *s, void *unused)
@@ -384,6 +393,7 @@ static int mtk_sh_debugfs_show(struct seq_file *s, void *unused)
 		   sh->last_wp);
 	seq_printf(s, "frames %u errors %u active 0x%x\n",
 		   sh->frames, sh->errors, sh->active_mask);
+	seq_printf(s, "unknown %u\n", sh->unknown);
 
 	return 0;
 }
@@ -452,6 +462,21 @@ static void mtk_sh_replay_calibration(struct mtk_sh *sh,
 	release_firmware(fw);
 }
 
+static void mtk_sh_disconnect(struct mtk_sh *sh)
+{
+	debugfs_remove_recursive(sh->debugfs);
+
+	/*
+	 * Unregistering SENSOR waits for a pending drain to finish. Keep
+	 * CHRE registered until IIO has shut down any active buffers.
+	 * The same ordering applies when registering the second sensor fails.
+	 */
+	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
+	if (sh->iio_group)
+		devres_release_group(sh->dev, sh->iio_group);
+	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
+}
+
 static int mtk_sh_probe(struct platform_device *pdev)
 {
 	struct mtk_sh *sh;
@@ -463,7 +488,10 @@ static int mtk_sh_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	sh->dev = &pdev->dev;
-	sh->sensors = mtk_sh_sensors;
+	sh->sensors = devm_kmemdup(sh->dev, mtk_sh_sensors, sizeof(mtk_sh_sensors),
+				   GFP_KERNEL);
+	if (!sh->sensors)
+		return -ENOMEM;
 	sh->num_sensors = ARRAY_SIZE(mtk_sh_sensors);
 	mutex_init(&sh->lock);
 	mutex_init(&sh->tx_lock);
@@ -508,12 +536,15 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, sh);
 
 	/* Wait for the SCP sensorhub task to announce init done before SET_CONFIG */
-	wait_for_completion_timeout(&sh->init_done, msecs_to_jiffies(2500));
+	if (!wait_for_completion_timeout(&sh->init_done, msecs_to_jiffies(2500))) {
+		ret = dev_err_probe(sh->dev, -ETIMEDOUT, "sensorhub init timed out\n");
+		goto err_disconnect;
+	}
 
 	/* announce the DRAM FIFO once before any sensor is used */
 	ret = mtk_sh_set_config(sh);
 	if (ret)
-		goto err_remove_debugfs;
+		goto err_disconnect;
 
 	for (i = 0; i < sh->num_sensors; i++)
 		mtk_sh_replay_calibration(sh, &sh->sensors[i]);
@@ -522,15 +553,21 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	 * The IIO devices are what the user sees; each sensor is enabled via
 	 * CHRE ConfigCmd when its buffer is enabled, so nothing samples at probe.
 	 */
+	sh->iio_group = devres_open_group(sh->dev, NULL, GFP_KERNEL);
+	if (!sh->iio_group) {
+		ret = -ENOMEM;
+		goto err_disconnect;
+	}
 	ret = mtk_sh_iio_register(sh);
+	devres_close_group(sh->dev, sh->iio_group);
 	if (ret)
-		goto err_remove_debugfs;
+		goto err_disconnect;
 
 	return 0;
 
-err_remove_debugfs:
-	debugfs_remove_recursive(sh->debugfs);
-	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
+err_disconnect:
+	mtk_sh_disconnect(sh);
+	goto err_rproc_shutdown;
 err_unreg_sensor:
 	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
 err_rproc_shutdown:
@@ -543,9 +580,7 @@ static void mtk_sh_remove(struct platform_device *pdev)
 {
 	struct mtk_sh *sh = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(sh->debugfs);
-	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
-	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
+	mtk_sh_disconnect(sh);
 	rproc_shutdown(scp_get_rproc(sh->scp));
 	scp_put(sh->scp);
 }

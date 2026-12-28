@@ -3,6 +3,8 @@ config MTK_SENSORHUB
 	tristate "MediaTek SCP sensor hub (IPI_SENSOR client and IIO front end)"
 	depends on MTK_SCP
 	depends on IIO
+	select IIO_BUFFER
+	select IIO_KFIFO_BUF
 	help
 	  Say yes here to expose the sensors behind MediaTek's SCP sensor hub as
 	  IIO devices. The hub speaks MediaTek's own protocol over the SCP's
@@ -10,8 +12,9 @@ config MTK_SENSORHUB
 	  themselves through a ring buffer in DRAM.
 
 config MTK_SENSORHUB_KUNIT_TEST
-	tristate "KUnit tests for the SCP sensorhub ring parser and the scales" if !KUNIT_ALL_TESTS
-	depends on MTK_SENSORHUB || KUNIT_ALL_TESTS
+	bool "KUnit tests for the SCP sensorhub ring parser and the scales" if !KUNIT_ALL_TESTS
+	depends on KUNIT && MTK_SENSORHUB
+	depends on KUNIT=y || MTK_SENSORHUB=m
 	default KUNIT_ALL_TESTS
 	help
 	  Unit tests for the frame parsing of the SCP sensorhub ring (including a

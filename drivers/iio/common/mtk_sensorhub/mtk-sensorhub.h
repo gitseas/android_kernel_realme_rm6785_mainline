@@ -19,7 +19,7 @@
 struct mtk_sh_sensor {
 	const char *name;
 	u8 type;
-	u32 rate_hz;
+	u32 rate_uhz;
 	struct iio_dev *indio;
 };
 
@@ -40,11 +40,13 @@ struct mtk_sh {
 	unsigned int chre_rx_len;
 	u32 chre_seq;
 	unsigned int active_mask;
+	void *iio_group;
 	struct mtk_sh_sensor *sensors;
 	unsigned int num_sensors;
 	u32 last_wp;
 	unsigned int frames;
 	unsigned int errors;
+	unsigned int unknown;
 	unsigned long first_seen[BITS_TO_LONGS(MTK_SH_TYPE_MAX)];
 	struct dentry *debugfs;
 };

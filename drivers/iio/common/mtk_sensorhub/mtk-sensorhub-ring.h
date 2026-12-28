@@ -95,10 +95,16 @@ size_t mtk_sh_frame_size(u8 type);
  * @wp: write pointer
  * @size: ring capacity reported by the SCP
  *
- * Return: 0 when both pointers are smaller than @size, -EINVAL otherwise. A ring
+ * Return: 0 for aligned offsets within a whole-slot ring, -EINVAL otherwise. A ring
  * whose size is zero or larger than the mapping is caught by the caller.
  */
 int mtk_sh_ring_valid(u32 rp, u32 wp, u32 size);
+
+/* Call only after validating both byte offsets. */
+static inline u32 mtk_sh_ring_distance(u32 rp, u32 wp, u32 size)
+{
+	return wp >= rp ? wp - rp : size - rp + wp;
+}
 
 /**
  * mtk_sh_next_frame() - read the frame at @pos

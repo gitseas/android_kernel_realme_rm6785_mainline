@@ -14,10 +14,11 @@
  *
  * The samples arrive unsolicited from the SCP, so the buffer needs no trigger of
  * its own: the client pushes each frame as it drains the ring, and the frame's
- * own timestamp goes with it. What the buffer's lifetime controls is the sensor:
+ * arrival time is recorded by IIO. What the buffer's lifetime controls is the sensor:
  * enabling a buffer ACTIVATEs the sensor on the hub and disabling it switches the
  * sensor off again, which is what keeps the hub from sampling when nothing reads.
  */
+#include <linux/bits.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
@@ -26,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/time64.h>
 #include <linux/unaligned.h>
+#include <linux/units.h>
 
 #include "mtk-sensorhub.h"
 #include "mtk-sensorhub-scale.h"
@@ -34,14 +36,39 @@
 #define MTK_SH_MAX_CHANNELS	3
 
 struct mtk_sh_iio {
-	struct mtk_sh_sensor *sensor;	/* rate_hz is kept here, so it is not const */
+	struct mtk_sh_sensor *sensor;	/* rate_uhz is kept here, so it is not const */
 	struct mtk_sh *sh;
-	struct iio_chan_spec chans[MTK_SH_MAX_CHANNELS];
+	struct iio_chan_spec chans[MTK_SH_MAX_CHANNELS + 1];
+	bool deliver;			/* protected by sh->lock */
 };
 
 static const char * const mtk_sh_axis_name[MTK_SH_MAX_CHANNELS] = {
 	"x", "y", "z",
 };
+
+/* ICM40607: Android reports 12.5..200 Hz. Keep the two endpoints and
+ * the 50 Hz rate used on the POCO until other rates have been verified.
+ */
+static const int mtk_sh_imu_rates[] = { 12, 500000, 50, 0, 200, 0 };
+
+static int mtk_sh_read_avail(struct iio_dev *indio_dev,
+			     const struct iio_chan_spec *chan, const int **vals,
+			     int *type, int *length, long mask)
+{
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EINVAL;
+
+	*vals = mtk_sh_imu_rates;
+	*type = IIO_VAL_INT_PLUS_MICRO;
+	*length = ARRAY_SIZE(mtk_sh_imu_rates);
+
+	return IIO_AVAIL_LIST;
+}
+
+static u64 mtk_sh_period_ns(u32 rate_uhz)
+{
+	return div_u64((u64)NSEC_PER_SEC * MICROHZ_PER_HZ, rate_uhz);
+}
 
 static int mtk_sh_read_raw(struct iio_dev *indio_dev,
 			   struct iio_chan_spec const *chan,
@@ -49,6 +76,7 @@ static int mtk_sh_read_raw(struct iio_dev *indio_dev,
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
 	s32 sval, sval2;
+	u32 rate;
 	int ret;
 
 	switch (mask) {
@@ -60,9 +88,10 @@ static int mtk_sh_read_raw(struct iio_dev *indio_dev,
 		*val2 = sval2;
 		return ret;
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		*val = priv->sensor->rate_hz;
-		*val2 = 0;
-		return IIO_VAL_INT;
+		rate = READ_ONCE(priv->sensor->rate_uhz);
+		*val = rate / MICROHZ_PER_HZ;
+		*val2 = rate % MICROHZ_PER_HZ;
+		return IIO_VAL_INT_PLUS_MICRO;
 	default:
 		return -EINVAL;
 	}
@@ -73,25 +102,34 @@ static int mtk_sh_write_raw(struct iio_dev *indio_dev,
 			    int val, int val2, long mask)
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
-	struct mtk_sh *sh = priv->sh;
-	u64 period_ns;
+	unsigned int i;
+	u32 rate;
+	int ret;
 
 	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
-	if (val <= 0)
+	for (i = 0; i < ARRAY_SIZE(mtk_sh_imu_rates); i += 2)
+		if (mtk_sh_imu_rates[i] == val && mtk_sh_imu_rates[i + 1] == val2)
+			break;
+	if (i == ARRAY_SIZE(mtk_sh_imu_rates))
 		return -EINVAL;
 
-	period_ns = div_u64(NSEC_PER_SEC, val);
-	priv->sensor->rate_hz = val;
+	/* Batch while disabled, as in SCP_nanoHub.c:init_sensor_config_cmd.
+	 * Keep the stream state unchanged and commit only a confirmed rate.
+	 */
+	IIO_DEV_GUARD_CURRENT_MODE(indio_dev);
+	rate = val * MICROHZ_PER_HZ + val2;
+	ret = mtk_sh_chre_config(priv->sh, priv->sensor->type,
+				 iio_buffer_enabled(indio_dev), mtk_sh_period_ns(rate), 0);
+	if (!ret)
+		WRITE_ONCE(priv->sensor->rate_uhz, rate);
 
-	if (!iio_buffer_enabled(indio_dev))
-		return 0;
-
-	return mtk_sh_chre_config(sh, priv->sensor->type, true, period_ns, 0);
+	return ret;
 }
 
 static const struct iio_info mtk_sh_info = {
 	.read_raw = mtk_sh_read_raw,
+	.read_avail = mtk_sh_read_avail,
 	.write_raw = mtk_sh_write_raw,
 };
 
@@ -103,8 +141,7 @@ static const struct iio_info mtk_sh_info = {
 static int mtk_sh_buffer_preenable(struct iio_dev *indio_dev)
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
-	u32 rate_hz = priv->sensor->rate_hz ? priv->sensor->rate_hz : 50;
-	u64 period_ns = div_u64(NSEC_PER_SEC, rate_hz);
+	u64 period_ns = mtk_sh_period_ns(priv->sensor->rate_uhz);
 
 	return mtk_sh_chre_config(priv->sh, priv->sensor->type, true,
 				  period_ns, 0);
@@ -117,8 +154,32 @@ static int mtk_sh_buffer_postdisable(struct iio_dev *indio_dev)
 	return mtk_sh_chre_config(priv->sh, priv->sensor->type, false, 0, 0);
 }
 
+/*
+ * Keep IRQ delivery inside the lifetime of the active scan mask. Never
+ * hold the receive lock while waiting for a reply from the SCP.
+ */
+static int mtk_sh_start_delivery(struct iio_dev *indio)
+{
+	struct mtk_sh_iio *priv = iio_priv(indio);
+
+	guard(mutex)(&priv->sh->lock);
+	priv->deliver = true;
+	return 0;
+}
+
+static int mtk_sh_stop_delivery(struct iio_dev *indio)
+{
+	struct mtk_sh_iio *priv = iio_priv(indio);
+
+	guard(mutex)(&priv->sh->lock);
+	priv->deliver = false;
+	return 0;
+}
+
 static const struct iio_buffer_setup_ops mtk_sh_buffer_ops = {
 	.preenable = mtk_sh_buffer_preenable,
+	.postenable = mtk_sh_start_delivery,
+	.predisable = mtk_sh_stop_delivery,
 	.postdisable = mtk_sh_buffer_postdisable,
 };
 
@@ -165,7 +226,10 @@ static int mtk_sh_build_channels(struct mtk_sh_iio *priv, unsigned int *n)
 		chan->scan_type.realbits = 32;
 		chan->scan_type.storagebits = 32;
 		chan->scan_type.endianness = IIO_LE;
-		chan->info_mask_separate = BIT(IIO_CHAN_INFO_RAW);
+		/* Standard consumers look for in_accel_scale or in_anglvel_scale.
+		 * Retain the existing device-wide scale file for older readers.
+		 */
+		chan->info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE);
 		chan->info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SCALE) |
 						BIT(IIO_CHAN_INFO_SAMP_FREQ);
 		chan->info_mask_shared_by_all_available =
@@ -177,6 +241,7 @@ static int mtk_sh_build_channels(struct mtk_sh_iio *priv, unsigned int *n)
 		}
 	}
 
+	priv->chans[chans] = IIO_CHAN_SOFT_TIMESTAMP(chans);
 	*n = chans;
 	return 0;
 }
@@ -214,7 +279,7 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 		indio->info = &mtk_sh_info;
 		indio->modes = INDIO_BUFFER_SOFTWARE;
 		indio->channels = priv->chans;
-		indio->num_channels = nchans;
+		indio->num_channels = nchans + 1;
 
 		/*
 		 * No trigger of its own: the frames come from the SCP, and the
@@ -227,11 +292,17 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 		if (ret)
 			return ret;
 
+		ret = iio_device_set_clock(indio, CLOCK_BOOTTIME);
+		if (ret)
+			return ret;
+
 		ret = devm_iio_device_register(sh->dev, indio);
 		if (ret)
 			return ret;
 
+		mutex_lock(&sh->lock);
 		sensor->indio = indio;
+		mutex_unlock(&sh->lock);
 		dev_info(sh->dev, "iio device %s created\n", name);
 	}
 
@@ -249,27 +320,37 @@ void mtk_sh_iio_push(struct mtk_sh *sh, const struct mtk_sh_frame *frame)
 
 	for (i = 0; i < sh->num_sensors; i++) {
 		struct mtk_sh_sensor *sensor = &sh->sensors[i];
-		struct {
-			s32 vals[MTK_SH_MAX_CHANNELS];
-			s64 ts __aligned(8);
-		} scan = {};
-		size_t words, w;
+		struct iio_dev *indio;
+		struct mtk_sh_iio *priv;
+		IIO_DECLARE_BUFFER_WITH_TS(__le32, scan, MTK_SH_MAX_CHANNELS) = {};
+		unsigned int axis, pos = 0;
 
 		if (sensor->type != frame->type || !sensor->indio)
 			continue;
-		if (!iio_buffer_enabled(sensor->indio))
+		indio = sensor->indio;
+		priv = iio_priv(indio);
+		if (!priv->deliver)
 			return;
 
-		words = frame->payload_len / sizeof(s32);
-		if (words > MTK_SH_MAX_CHANNELS)
-			words = MTK_SH_MAX_CHANNELS;
-		for (w = 0; w < words; w++)
-			scan.vals[w] = (s32)get_unaligned_le32(frame->payload + 4 * w);
+		/* Pack the requested channels. Forcing an XYZ scan misplaces
+		 * the timestamp for readers asking for only X or Y.
+		 */
+		iio_for_each_active_channel(indio, axis) {
+			if (axis >= MTK_SH_MAX_CHANNELS ||
+			    axis >= frame->payload_len / sizeof(*scan))
+				return;
+			scan[pos++] = cpu_to_le32(get_unaligned_le32(frame->payload +
+								     axis * 4));
+		}
 		if (frame->type == MTK_SH_TYPE_PROXIMITY)
-			scan.vals[0] = scan.vals[0] ? 0 : 1;
+			scan[0] = cpu_to_le32(!scan[0]);
 
-		iio_push_to_buffers_with_timestamp(sensor->indio, &scan,
-						   frame->timestamp);
+		/*
+		 * Firmware timestamps are in the SCP domain, which can reset
+		 * independently and is not synchronized to the IIO clock yet.
+		 * Report arrival time, never pass a raw SCP counter as AP time.
+		 */
+		iio_push_to_buffers_with_ts(indio, scan, sizeof(scan), iio_get_time_ns(indio));
 		return;
 	}
 }
