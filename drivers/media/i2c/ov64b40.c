@@ -787,6 +787,7 @@ static int ov64b40_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int ov64b40_get_selection(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_selection *sel)
 {
@@ -797,6 +798,7 @@ static int ov64b40_get_selection(struct v4l2_subdev *sd,
 }
 
 static int ov64b40_set_pad_format(struct v4l2_subdev *sd,
+				  const struct v4l2_subdev_client_info *ci,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_format *fmt)
 {
