@@ -146,6 +146,8 @@ struct mtk_pmic_keys_info {
 	int irq;
 	int irq_r; /* optional: release irq if different */
 	bool wakeup:1;
+	bool press_armed:1;
+	bool release_armed:1;
 };
 
 struct mtk_pmic_keys {
@@ -279,42 +281,69 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 	return 0;
 }
 
+static int mtk_pmic_keys_disarm(struct mtk_pmic_keys *keys)
+{
+	int index, err = 0;
+
+	for (index = MTK_PMIC_MAX_KEY_COUNT - 1; index >= 0; index--) {
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+		int ret;
+
+		if (info->release_armed) {
+			ret = disable_irq_wake(info->irq_r);
+			if (!ret)
+				info->release_armed = false;
+			else if (!err)
+				err = ret;
+		}
+
+		if (info->press_armed) {
+			ret = disable_irq_wake(info->irq);
+			if (!ret)
+				info->press_armed = false;
+			else if (!err)
+				err = ret;
+		}
+	}
+	return err;
+}
+
 static int mtk_pmic_keys_suspend(struct device *dev)
 {
 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
-	int index;
+	int index, ret;
 
-	if (!device_may_wakeup(dev))
-		return 0;
+	ret = mtk_pmic_keys_disarm(keys);
+	if (ret || !device_may_wakeup(dev))
+		return ret;
 
 	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
-		if (keys->keys[index].wakeup) {
-			enable_irq_wake(keys->keys[index].irq);
-			if (keys->keys[index].irq_r > 0)
-				enable_irq_wake(keys->keys[index].irq_r);
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+
+		if (!info->wakeup)
+			continue;
+		ret = enable_irq_wake(info->irq);
+		if (ret)
+			goto rollback;
+		info->press_armed = true;
+		if (info->irq_r > 0) {
+			ret = enable_irq_wake(info->irq_r);
+			if (ret)
+				goto rollback;
+			info->release_armed = true;
 		}
 	}
-
 	return 0;
+
+rollback:
+	if (mtk_pmic_keys_disarm(keys))
+		dev_err(dev, "failed to restore key wake settings\n");
+	return ret;
 }
 
 static int mtk_pmic_keys_resume(struct device *dev)
 {
-	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
-	int index;
-
-	if (!device_may_wakeup(dev))
-		return 0;
-
-	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
-		if (keys->keys[index].wakeup) {
-			disable_irq_wake(keys->keys[index].irq);
-			if (keys->keys[index].irq_r > 0)
-				disable_irq_wake(keys->keys[index].irq_r);
-		}
-	}
-
-	return 0;
+	return mtk_pmic_keys_disarm(dev_get_drvdata(dev));
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mtk_pmic_keys_pm_ops, mtk_pmic_keys_suspend,

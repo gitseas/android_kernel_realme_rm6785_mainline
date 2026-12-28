@@ -89,6 +89,7 @@ struct mt6397_rtc {
 	u32                     year_base;
 	const struct mtk_rtc_data *data;
 	struct reboot_mode_driver reboot;
+	bool                    wake_armed;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */
