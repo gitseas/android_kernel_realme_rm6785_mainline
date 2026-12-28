@@ -15,7 +15,12 @@
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 
+struct sys_off_data;
+
 #define RTC_BBPU               0x0000
+#define RTC_BBPU_PWREN         BIT(0)
+#define RTC_BBPU_CLR           BIT(1)
+#define RTC_BBPU_RELOAD        BIT(5)
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
@@ -71,11 +76,17 @@
 #define RTC_PDN2               0x002e
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
 
+#define RTC_PROT_MT6358        0x0034
+#define RTC_PROT_UNLOCK1       0x586a
+#define RTC_PROT_UNLOCK2       0x9136
+
 #define MTK_RTC_POLL_DELAY_US  10
 #define MTK_RTC_POLL_TIMEOUT   (jiffies_to_usecs(HZ))
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	u32                     prot;	/* 0: no write interface protection known */
+	int (*power_off)(struct sys_off_data *data);
 };
 
 struct mt6397_rtc {
