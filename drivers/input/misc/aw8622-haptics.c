@@ -51,6 +51,7 @@
  * @level: last requested magnitude, 0 when idle
  * @lock: serialises the PWM and GPIO updates
  * @play_work: applies @level outside the FF callback
+ * @inhibited: ignore new requests from suspend or removal until resume
  * @active: whether the actuator is currently driven
  */
 struct aw8622_haptic {
@@ -63,6 +64,7 @@ struct aw8622_haptic {
 	struct mutex lock; /* serialises the pwm and gpio updates */
 	struct work_struct play_work;
 	bool active;
+	bool inhibited;
 };
 
 static u64 aw8622_magnitude_to_duty_ns(u64 period_ns, u16 level)
@@ -101,7 +103,10 @@ static int aw8622_start(struct aw8622_haptic *haptic, u16 level)
 	ret = pwm_apply_might_sleep(haptic->pwm, &state);
 	if (ret) {
 		dev_err(haptic->dev, "cannot apply the pwm state: %d\n", ret);
+		/* A previous successful effect may still own the PWM. */
+		pwm_disable(haptic->pwm);
 		gpiod_set_value_cansleep(haptic->enable_gpio, 0);
+		haptic->active = false;
 		return ret;
 	}
 
@@ -129,10 +134,12 @@ static void aw8622_play_work(struct work_struct *work)
 	u16 level = READ_ONCE(haptic->level);
 
 	mutex_lock(&haptic->lock);
-	if (level)
-		aw8622_start(haptic, level);
-	else
+	if (level && !READ_ONCE(haptic->inhibited)) {
+		if (aw8622_start(haptic, level))
+			cmpxchg(&haptic->level, level, 0);
+	} else {
 		aw8622_stop(haptic);
+	}
 	mutex_unlock(&haptic->lock);
 }
 
@@ -143,6 +150,8 @@ static int aw8622_play_effect(struct input_dev *dev, void *data,
 	u16 level = effect->u.rumble.strong_magnitude ?:
 		    effect->u.rumble.weak_magnitude;
 
+	if (READ_ONCE(haptic->inhibited))
+		return -EBUSY;
 	WRITE_ONCE(haptic->level, level);
 	schedule_work(&haptic->play_work);
 
@@ -154,6 +163,7 @@ static void aw8622_close(struct input_dev *input)
 	struct aw8622_haptic *haptic = input_get_drvdata(input);
 
 	cancel_work_sync(&haptic->play_work);
+	WRITE_ONCE(haptic->level, 0);
 	mutex_lock(&haptic->lock);
 	aw8622_stop(haptic);
 	mutex_unlock(&haptic->lock);
@@ -237,7 +247,9 @@ static int aw8622_suspend(struct device *dev)
 {
 	struct aw8622_haptic *haptic = dev_get_drvdata(dev);
 
-	cancel_work_sync(&haptic->play_work);
+	WRITE_ONCE(haptic->inhibited, true);
+	disable_work_sync(&haptic->play_work);
+	WRITE_ONCE(haptic->level, 0);
 	mutex_lock(&haptic->lock);
 	aw8622_stop(haptic);
 	mutex_unlock(&haptic->lock);
@@ -249,7 +261,9 @@ static void aw8622_remove(struct platform_device *pdev)
 {
 	struct aw8622_haptic *haptic = platform_get_drvdata(pdev);
 
-	cancel_work_sync(&haptic->play_work);
+	WRITE_ONCE(haptic->inhibited, true);
+	disable_work_sync(&haptic->play_work);
+	WRITE_ONCE(haptic->level, 0);
 	mutex_lock(&haptic->lock);
 	aw8622_stop(haptic);
 	mutex_unlock(&haptic->lock);
@@ -258,13 +272,11 @@ static void aw8622_remove(struct platform_device *pdev)
 static int aw8622_resume(struct device *dev)
 {
 	struct aw8622_haptic *haptic = dev_get_drvdata(dev);
-	u16 level = READ_ONCE(haptic->level);
 
-	mutex_lock(&haptic->lock);
-	if (level)
-		aw8622_start(haptic, level);
-	mutex_unlock(&haptic->lock);
-
+	/* A rumble effect belongs to the session that requested it. */
+	WRITE_ONCE(haptic->level, 0);
+	enable_work(&haptic->play_work);
+	WRITE_ONCE(haptic->inhibited, false);
 	return 0;
 }
 
