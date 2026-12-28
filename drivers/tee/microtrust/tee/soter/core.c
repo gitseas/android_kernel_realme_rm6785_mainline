@@ -21,6 +21,8 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/sizes.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
@@ -48,20 +50,36 @@ static DECLARE_COMPLETION(shm_pool_registered);
 
 int teei_new_capi_init(void)
 {
-	if (reserved_mem) {
-		int ret = soter_register_shm_pool(
-				reserved_mem->base, reserved_mem->size);
+	int ret;
 
-		if (!ret) {
-			atomic_set(&is_shm_pool_available, 1);
-			complete_all(&shm_pool_registered);
-		}
-		return ret;
+	if (!reserved_mem)
+		ret = -ENODEV;
+	else
+		ret = soter_register_shm_pool(reserved_mem->base, reserved_mem->size);
+	if (ret > 0)
+		ret = -EIO;
+	atomic_set(&is_shm_pool_available, ret ? ret : 1);
+	complete_all(&shm_pool_registered);
+	return ret;
+}
+
+static int soter_wait_for_pool(void)
+{
+	int status = atomic_read(&is_shm_pool_available);
+	long ret;
+
+	if (!status) {
+		ret = wait_for_completion_interruptible_timeout(&shm_pool_registered,
+								msecs_to_jiffies(10000));
+		if (ret < 0)
+			return -EINTR;
+		if (!ret)
+			return -ETIMEDOUT;
+		status = atomic_read(&is_shm_pool_available);
 	}
-
-	IMSG_ERROR("capi reserve memory is NULL!\n");
-
-	return -ENOMEM;
+	if (status != 1)
+		return status < 0 ? status : -EIO;
+	return 0;
 }
 
 static void soter_get_version(struct tee_device *teedev,
@@ -80,6 +98,9 @@ static int soter_open(struct tee_context *ctx)
 	struct soter_context_data *ctxdata;
 	int ret;
 
+	ret = soter_wait_for_pool();
+	if (ret)
+		return ret;
 	ctxdata = kzalloc(sizeof(*ctxdata), GFP_KERNEL);
 	if (!ctxdata)
 		return -ENOMEM;
@@ -88,12 +109,6 @@ static int soter_open(struct tee_context *ctx)
 	INIT_LIST_HEAD(&ctxdata->sess_list);
 
 	ctx->data = ctxdata;
-
-	if (!atomic_read(&is_shm_pool_available)) {
-		ret = wait_for_completion_interruptible(&shm_pool_registered);
-		if (ret == -ERESTARTSYS)
-			return -EINTR;
-	}
 
 	return 0;
 }
@@ -202,6 +217,9 @@ static int soter_validate_shm_range(phys_addr_t paddr, size_t size)
 	phys_addr_t end;
 	unsigned long pfn, end_pfn;
 
+	if (!paddr || paddr % PAGE_SIZE || size % PAGE_SIZE)
+		return -EINVAL;
+
 	if (size < 2 * SOTER_SHM_NUM_PRIV_PAGES * PAGE_SIZE) {
 		IMSG_ERROR("too small shared memory area (%zu)\n", size);
 		return -EINVAL;
@@ -213,7 +231,7 @@ static int soter_validate_shm_range(phys_addr_t paddr, size_t size)
 	}
 
 	pfn = PFN_DOWN(paddr);
-	end_pfn = PFN_UP(end);
+	end_pfn = PFN_DOWN(end);
 	for (; pfn < end_pfn; pfn++) {
 		if (pfn_valid(pfn)) {
 			IMSG_ERROR("soter shm [0x%llx..0x%llx) overlaps Linux RAM (pfn %#lx), refusing\n",
@@ -223,6 +241,104 @@ static int soter_validate_shm_range(phys_addr_t paddr, size_t size)
 		}
 	}
 
+	return 0;
+}
+
+static int soter_match_window(phys_addr_t paddr, size_t size,
+			      phys_addr_t base, phys_addr_t extent)
+{
+	if (base != paddr || extent != size || size != SZ_8M ||
+	    !IS_ALIGNED(paddr, SZ_16M) ||
+	    paddr < 0x40000000ULL || paddr > 0x90000000ULL - SZ_8M)
+		return -EINVAL;
+	return soter_validate_shm_range(paddr, size);
+}
+
+static int soter_ranges_disjoint(phys_addr_t a, phys_addr_t len_a,
+				 phys_addr_t b, phys_addr_t len_b)
+{
+	phys_addr_t end_a, end_b;
+
+	if (!len_a || !len_b || check_add_overflow(a, len_a, &end_a) ||
+	    check_add_overflow(b, len_b, &end_b))
+		return -EINVAL;
+	return end_a <= b || end_b <= a ? 0 : -EBUSY;
+}
+
+static struct reserved_mem *soter_window;
+
+/* Run before the first secure call, even on explicit module load. */
+int soter_check_board(void)
+{
+	struct device_node *dev __free(device_node) = NULL;
+	struct device_node *window __free(device_node) = NULL;
+	struct device_node *parent __free(device_node) = NULL;
+	struct device_node *reservations __free(device_node) = NULL;
+	struct reserved_mem *r;
+	int ret;
+
+	soter_window = NULL;
+	if (!of_machine_is_compatible("xiaomi,rosemary"))
+		return -ENODEV;
+	dev = of_find_compatible_node(NULL, NULL, "microtrust,utos");
+	if (!dev || !of_device_is_available(dev) ||
+	    of_reserved_mem_region_count(dev) != 1)
+		return -ENODEV;
+	window = of_parse_phandle(dev, "memory-region", 0);
+	if (!window || !of_device_is_available(window) ||
+	    !of_device_is_compatible(window, "microtrust,shared_mem") ||
+	    !of_property_read_bool(window, "no-map") ||
+	    of_property_read_bool(window, "reusable"))
+		return -ENODEV;
+	parent = of_get_parent(window);
+	reservations = of_find_node_by_path("/reserved-memory");
+	if (!parent || parent != reservations)
+		return -EINVAL;
+	r = of_reserved_mem_lookup(window);
+	if (!r)
+		return -EINVAL;
+	ret = soter_match_window(r->base, r->size, r->base, r->size);
+	if (ret)
+		return ret;
+
+	for_each_available_child_of_node_scoped(parent, node) {
+		struct reserved_mem *peer;
+		struct resource reg;
+		int count, i;
+
+		if (!of_property_present(node, "reg")) {
+			peer = of_reserved_mem_lookup(node);
+			if (!peer)
+				return -EINVAL;
+			if (node == window)
+				continue;
+			ret = soter_ranges_disjoint(r->base, r->size,
+						    peer->base, peer->size);
+			if (ret)
+				return ret;
+			continue;
+		}
+		/* On MT6785 each static reservation uses two cells per field. */
+		count = of_property_count_u32_elems(node, "reg");
+		if (count <= 0 || count % 4 || of_n_addr_cells(node) != 2 ||
+		    of_n_size_cells(node) != 2)
+			return -EINVAL;
+		for (i = 0; i < count / 4; i++) {
+			if (of_address_to_resource(node, i, &reg))
+				return -EINVAL;
+			if (node == window) {
+				if (count != 4 || reg.start != r->base ||
+				    resource_size(&reg) != r->size)
+					return -EINVAL;
+				continue;
+			}
+			ret = soter_ranges_disjoint(r->base, r->size, reg.start,
+						    resource_size(&reg));
+			if (ret)
+				return ret;
+		}
+	}
+	soter_window = r;
 	return 0;
 }
 
@@ -237,6 +353,9 @@ soter_config_shm_memremap(void **memremaped_shm)
 	void *va;
 	struct tee_shm_pool_mem_info priv_info;
 	struct tee_shm_pool_mem_info dmabuf_info;
+
+	if (!soter_window)
+		return ERR_PTR(-ENODEV);
 
 #ifdef TEEI_DTS_RESERVED_MEM
 	if (!reserved_mem) {
@@ -276,7 +395,8 @@ soter_config_shm_memremap(void **memremaped_shm)
 	IMSG_INFO("reserved memory @ 0x%llx, size %zx\n",
 		(unsigned long long)paddr, size);
 
-	ret = soter_validate_shm_range(paddr, size);
+	ret = soter_match_window(paddr, size, soter_window->base,
+				 soter_window->size);
 	if (ret) {
 #ifndef TEEI_DTS_RESERVED_MEM
 		kfree(reserved_mem);
@@ -305,7 +425,9 @@ soter_config_shm_memremap(void **memremaped_shm)
 	dmabuf_info.size = size - SOTER_SHM_NUM_PRIV_PAGES * PAGE_SIZE;
 
 	pool = isee_shm_pool_alloc_res_mem(&priv_info, &dmabuf_info);
-	if (IS_ERR(pool)) {
+	if (IS_ERR_OR_NULL(pool)) {
+		if (!pool)
+			pool = ERR_PTR(-ENOMEM);
 		iounmap(va);
 #ifndef TEEI_DTS_RESERVED_MEM
 		kfree(reserved_mem);
@@ -328,7 +450,12 @@ static void soter_remove(struct soter_priv *soter)
 	isee_device_unregister(soter->teedev);
 
 	isee_shm_pool_free(soter->pool);
-	mutex_destroy(&soter->call_queue.mutex);
+	if (soter->memremaped_shm)
+		iounmap(soter->memremaped_shm);
+#ifndef TEEI_DTS_RESERVED_MEM
+	kfree(reserved_mem);
+	reserved_mem = NULL;
+#endif
 
 	kfree(soter);
 }
@@ -381,9 +508,16 @@ err:
 		 */
 		isee_device_unregister(soter_priv->teedev);
 		kfree(soter_priv);
+		soter_priv = NULL;
 	}
 	if (pool)
 		isee_shm_pool_free(pool);
+	if (memremaped_shm)
+		iounmap(memremaped_shm);
+#ifndef TEEI_DTS_RESERVED_MEM
+	kfree(reserved_mem);
+	reserved_mem = NULL;
+#endif
 	return rc;
 }
 int cz_init_soter_driver_init(void) { return soter_driver_init(); }

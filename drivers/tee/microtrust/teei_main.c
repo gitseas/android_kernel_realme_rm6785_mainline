@@ -5,6 +5,7 @@
  */
 #include <linux/module.h>
 
+int soter_check_board(void);
 int cz_init_tee_init(void);
 int cz_init_soter_driver_init(void);
 int cz_init_teei_client_init(void);
@@ -22,6 +23,9 @@ static int __init microtrust_teei_init(void)
 {
 	int ret;
 
+	ret = soter_check_board();
+	if (ret)
+		return ret;
 	ret = cz_init_tee_init();
 	if (ret)
 		return ret;
