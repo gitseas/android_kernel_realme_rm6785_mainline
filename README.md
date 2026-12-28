@@ -1,12 +1,17 @@
 # mt6785-linux (`linux-7.4` branch)
 
-This branch holds the Linux 7.4 port of MediaTek MT6785 (Helio G90T / Helio G95) that currently runs on our POCO M5s (`rosemary`) from internal `boot_a`. It keeps the kernel, in-tree connectivity drivers, TEE, `tools/rosemary-modem`, and `tools/audio-ucm` in one tree.
+This out-of-tree port adds MediaTek MT6785 support to Linux 7.4. We tested a POCO M5s (`rosemary`). The repository contains kernel sources, connectivity and TEE drivers, modem tools and an audio profile. It does not include a flashable phone image.
 
-Use `main` (`v0.3.0`) if you want the older Linux 7.3.4 kernel. Note that `main` still has the `wwan_tx()` double free and the inverted MT6359 playback gain scale (`0 = +8 dB`), so don't put this branch's UCM2 profile on `main`.
+## Source and test build
+
+- Our local `v7.4` tag points to a snapshot created for this repository. Its tree (`99d355a6`) matches [upstream Linux 7.4](https://github.com/torvalds/linux/commit/87b69755cfd30f028f8f8822a7f1ea88036f7d88). The snapshot starts a separate history and has its own tag and commit IDs.
+- [f02460ffe](https://github.com/mkukuruza/mt6785-linux/tree/f02460ffecc5bebbfbdefba635324983b3900e8f) matches all 98,147 entries in the source manifest for `7.4.0-p740d`. We compared the running kernel configuration, build notes and all 965 installed module hashes with that build. The public configuration uses a different release suffix. Build and install a matching module set for each kernel.
+- The phone booted from `boot_a` through a modified LK bootloader (Kaeru) on 28 December 2026. We have no stock bootloader result. We kept `clk_ignore_unused` and `pd_ignore_unused` enabled.
+- The table covers that boot and the earlier RAM trial where noted. A checkout of the branch tip has no separate phone test.
+
+> On `main` (7.3.4), the MT6359 playback control selects +8 dB at 0. Never install this branch's UCM2 profile there. Keep the modem disabled on `main` because of the `wwan_tx()` double free.
 
 ## Status on rosemary (POCO M5s)
-
-Every entry below comes from `7.4.0-p740d` (permanent `boot_a` install on 28 December 2026, or the earlier RAM trial where noted): 965 modules, zero failed units, booted through the stock LK bootloader. Anything we haven't checked on hardware stays marked that way.
 
 | Feature | State | What we checked |
 | --- | --- | --- |
@@ -14,14 +19,14 @@ Every entry below comes from `7.4.0-p740d` (permanent `boot_a` install on 28 Dec
 | USB networking | Works | `cdc_acm` + `cdc_ncm` at USB 2.0 high-speed (480M). Type-C reports PD 3.0 for power negotiation only, not USB 3.0 data. |
 | Internal storage (UFS) | Works | Root filesystem survives an LK reboot and three `s2idle` cycles. |
 | FDE (LUKS2) | Partial | `dm_crypt` loopback test in `/run` passed (`aes-xts` 256-bit, 1256.8 MiB/s encrypt, 1300.5 MiB/s decrypt). Full rootfs unlock flow hasn't been deployed. |
-| Battery, charging, thermal | Works | `mt6359_fg`, `ln8000`, `mt6360-chg`, and `mt6360-tcpc` read live, and all 10 thermal zones report temperatures (`cpu-big1` moved 33.9 to 58.5 to 38.4 C under load). Long-run 45-50% hold and 8% shutdown aren't verified yet. |
+| Battery, charging, thermal | Partial | `mt6359_fg`, `ln8000`, `mt6360-chg`, and `mt6360-tcpc` read live, and all 10 thermal zones report temperatures (`cpu-big1` moved 33.9 to 58.5 to 38.4 C under load). Long-run 45-50% hold and 8% shutdown aren't verified yet. |
 | Display (`DSI-1`, S6E8FC0) | Telemetry only | `modetest` reports `1080x2400` at 60 Hz, and backlight responds to writes. Nobody looked at the phone panel directly during the unattended check. |
 | 3D (`Mali-G76 MC4`, Panfrost) | Works (GLES) | OpenGL ES 3.1 renders off-screen (`glmark2-es2-drm` build test: 529 FPS at `1080x2400`). Vulkan (`panvk`) still needs `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1`. |
 | Wi-Fi (`gen4m`) | Works | Connects on 5 GHz (433.3 MBit/s) with a randomized MAC, reconnects cleanly, and scans 17 BSS right after three `s2idle` cycles. On `systemd 262.2`, `systemd-resolved` asserted once on `wlan0` start and recovered (upgraded to `263-1`, next start not retested yet). |
-| Bluetooth (`btmtkbtif`) | Partial | Controller comes up, reads its factory `BD_ADDR` (no randomization yet), runs BR/EDR and BLE scans, and starts BLE pairing. Explicit `BD_ADDR` log lines were removed, though raw `btmtkbtif` `BT tx/rx` dumps in `dmesg` still contain it. BR/EDR `l2ping` and audio bonding aren't confirmed. |
+| Bluetooth (`btmtkbtif`) | Partial | Controller comes up, reads its factory `BD_ADDR` (no randomization yet), runs BR/EDR and BLE scans, and starts BLE pairing. The driver logs the first eight packets in each direction by default. Remove raw Bluetooth packets from logs before sharing them because they can contain the controller address. BR/EDR `l2ping` and audio bonding aren't confirmed. |
 | Speaker (`mt6359` + `aw87xxx`) | Quiet test only | Plays `-40.02 dBFS` at verified minimum gain (`0 = -10.00 dB`, `invert = 1`) and shows up on an external mic. Loudness and quality haven't been checked by ear. |
 | Microphones | Noise floor only | Stereo `hw:0,1` settled to `-59.13 / -57.18 dBFS` in 70-80 ms on an earlier RAM trial of this exact kernel. Speech hasn't been tested. |
-| Earpiece and headset jack | Unverified | `RCV Mux` plays quietly with no errors and `pmic-codec-accdet` registers the jack input device, but neither was checked with an ear or wired headphones. |
+| Earpiece and headset jack | Unverified | The receiver route accepted quiet playback without errors. The external microphone did not confirm a tone. `pmic-codec-accdet` registered the jack input device. We did not test wired headphones. |
 | Haptics (`aw8622`) | Works | `FF_RUMBLE` vibrates cleanly (208 Hz peak measured on an external mic). |
 | Cameras (`ov64b40`, `imx355`, `ov13b10`) | Raw V4L2 only | All three capture 5/5 non-zero raw frames via `v4l2-ctl`. `libcamera` sees zero cameras on this kernel because `CONFIG_DMABUF_HEAPS` and `CONFIG_UDMABUF` aren't enabled yet (and userspace `libcamera` also needs updated IPA tuning and driver config). |
 | Flash and IR TX | Driver only | Both flash LEDs toggle in sysfs and `ir-ctl` sends `nec:0x10` without errors. Light and IR emission weren't watched. |
@@ -32,8 +37,8 @@ Every entry below comes from `7.4.0-p740d` (permanent `boot_a` install on 28 Dec
 | Touchscreen (`ft3418_ts`) | Driver bound | Probes cleanly as `event3`. Nobody touched the screen during the unattended audit. |
 | Fingerprint (`goodix_fp`) | Driver bound | Probes as `/dev/goodix_fp`, but the TEE path (`teei`) isn't enabled. |
 | SD card and USB OTG | Untested | Card slot was empty and no OTG device was plugged in. |
-| Modem (`rosemary_ccci`) | Disabled | Our test phone has no SIM installed, so `rosemary_ccci` stays blacklisted and `rosemary-modem.service` stays off. Kernel lifecycle fixes are included, while the stricter `rosemary-modemd` parser lives outside this tree. |
-| Sleep (`s2idle`) | Works (3/3) | Three consecutive `rtcwake -m freeze -s 10` cycles succeeded with zero faults and preserved UFS, sensors, Wi-Fi scanning, and USB gadget state. Deep sleep (`mem`) stays blocked until watchdog handover is solved. |
+| Modem (`rosemary_ccci`) | Disabled | We blacklisted `rosemary_ccci` and disabled `rosemary-modem.service` for these tests. Kernel lifecycle fixes are included, while the stricter `rosemary-modemd` parser lives outside this tree. |
+| Sleep (`s2idle`) | Works (3/3) | Three consecutive `rtcwake -m freeze -s 10` cycles succeeded with zero faults and preserved UFS, sensors, Wi-Fi scanning, and USB gadget state. The kernel also offers `deep`. We have no verified watchdog recovery in that mode, so we left it untested. |
 
 ## What's in this branch
 
