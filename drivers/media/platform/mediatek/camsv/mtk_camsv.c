@@ -215,6 +215,7 @@ static inline struct camsv_buf *to_camsv_buf(struct vb2_v4l2_buffer *vb)
 
 struct camsv_fmt {
 	u32 fourcc;
+	u32 codes[2];
 	const char *desc;
 	bool packed_raw10;
 	u32 fmt_sel;
@@ -224,6 +225,7 @@ struct camsv_fmt {
 static const struct camsv_fmt camsv_formats[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_MTISP_SRGGB10P,
+		.codes = { MEDIA_BUS_FMT_SRGGB10_1X10 },
 		.desc = "10-bit Bayer RGGB, MediaTek packed",
 		.packed_raw10 = true,
 		.fmt_sel = CAMSV_FMT_RAW10,
@@ -231,6 +233,7 @@ static const struct camsv_fmt camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SBGGR8,
+		.codes = { MEDIA_BUS_FMT_SBGGR8_1X8, MEDIA_BUS_FMT_SBGGR10_1X10 },
 		.desc = "8-bit Bayer BGBG/GRGR",
 		.packed_raw10 = false,
 		.fmt_sel = CAMSV_FMT_RAW8,
@@ -238,6 +241,7 @@ static const struct camsv_fmt camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SGBRG8,
+		.codes = { MEDIA_BUS_FMT_SGBRG8_1X8, MEDIA_BUS_FMT_SGBRG10_1X10 },
 		.desc = "8-bit Bayer GBGB/RGRG",
 		.packed_raw10 = false,
 		.fmt_sel = CAMSV_FMT_RAW8,
@@ -245,6 +249,7 @@ static const struct camsv_fmt camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SGRBG8,
+		.codes = { MEDIA_BUS_FMT_SGRBG8_1X8, MEDIA_BUS_FMT_SGRBG10_1X10 },
 		.desc = "8-bit Bayer GRGR/BGBG",
 		.packed_raw10 = false,
 		.fmt_sel = CAMSV_FMT_RAW8,
@@ -252,6 +257,7 @@ static const struct camsv_fmt camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SRGGB8,
+		.codes = { MEDIA_BUS_FMT_SRGGB8_1X8, MEDIA_BUS_FMT_SRGGB10_1X10 },
 		.desc = "8-bit Bayer RGRG/GBGB",
 		.packed_raw10 = false,
 		.fmt_sel = CAMSV_FMT_RAW8,
@@ -742,12 +748,36 @@ static int camsv_querycap(struct file *file, void *priv, struct v4l2_capability 
 
 static int camsv_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(camsv_formats))
+	unsigned int i, index = 0;
+
+	for (i = 0; i < ARRAY_SIZE(camsv_formats); i++) {
+		const struct camsv_fmt *fmt = &camsv_formats[i];
+
+		if (f->mbus_code && f->mbus_code != fmt->codes[0] &&
+		    f->mbus_code != fmt->codes[1])
+			continue;
+		if (index++ != f->index)
+			continue;
+
+		f->pixelformat = fmt->fourcc;
+		strscpy(f->description, fmt->desc, sizeof(f->description));
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int camsv_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
+{
+	if (f->index || camsv_find_fmt(f->pixel_format)->fourcc != f->pixel_format)
 		return -EINVAL;
 
-	f->pixelformat = camsv_formats[f->index].fourcc;
-	strscpy(f->description, camsv_formats[f->index].desc, sizeof(f->description));
-
+	f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	f->stepwise.min_width = 32;
+	f->stepwise.max_width = CAMSV_MAX_WIDTH;
+	f->stepwise.step_width = 4;
+	f->stepwise.min_height = 16;
+	f->stepwise.max_height = CAMSV_MAX_HEIGHT;
+	f->stepwise.step_height = 2;
 	return 0;
 }
 
@@ -797,6 +827,7 @@ static int camsv_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static const struct v4l2_ioctl_ops camsv_ioctl_ops = {
 	.vidioc_querycap = camsv_querycap,
 	.vidioc_enum_fmt_vid_cap = camsv_enum_fmt,
+	.vidioc_enum_framesizes = camsv_enum_framesizes,
 	.vidioc_g_fmt_vid_cap = camsv_g_fmt,
 	.vidioc_try_fmt_vid_cap = camsv_try_fmt,
 	.vidioc_s_fmt_vid_cap = camsv_s_fmt,
@@ -1154,7 +1185,7 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	camsv->vdev.release = video_device_release_empty;
 	camsv->vdev.lock = &camsv->vdev_lock;
 	camsv->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
-				  V4L2_CAP_READWRITE;
+				  V4L2_CAP_READWRITE | V4L2_CAP_IO_MC;
 	camsv->vdev.queue = &camsv->queue;
 	video_set_drvdata(&camsv->vdev, camsv);
 
