@@ -355,6 +355,9 @@ struct ap_query_md_feature_v2_1 {
 /* ---- one modem ------------------------------------------------------- */
 
 enum ccci_state {
+	MD_STATE_IDLE,		/* loader handoff, no boot requested */
+	MD_STATE_HELD,		/* power removal not confirmed */
+	MD_STATE_STOPPING,
 	MD_STATE_OFF,
 	MD_STATE_BOOTING,
 	MD_STATE_HS1,
@@ -460,7 +463,11 @@ struct ccci_md {
 
 	/* boot */
 	struct work_struct boot_work;
-	bool rails_on;		/* this driver enabled vmodem and vsram_md */
+	atomic_t boot_claimed;	/* includes the time before the worker starts */
+	bool stopping;		/* worker checks before touching the modem */
+	bool detached;		/* no further sysfs operations */
+	bool ccif_irqs_on;
+	bool vmodem_held, vsram_held; /* independent regulator references */
 	bool pm_held;		/* the runtime-PM reference this driver owns */
 	bool wdt_irq_on;	/* the modem's watchdog interrupt is enabled */
 	bool clks_on;		/* the CCIF clocks are enabled */
@@ -479,7 +486,9 @@ struct ccci_md {
 	u32 page_off;
 	unsigned int first_ccif_ms;	/* kernel start -> the first CCIF read */
 	struct reset_control *md_reset;	/* the TOPRGU MD reset line, if the DT has one */
-	struct mutex lock;
+	struct mutex lock;	/* serialize boot requests, stop and unbind */
+	struct mutex tx_gate;	/* drain userspace CCIF writes before clock stop */
+	struct mutex state_lock; /* RX and threaded watchdog transitions */
 	enum ccci_state state;
 	bool first_boot;
 	struct completion hs1, hs2;
@@ -552,10 +561,9 @@ void ccci_send_runtime_data(struct ccci_md *md, const void *query);
 /* port.c */
 int ccci_ports_init(struct ccci_md *md);
 void ccci_ports_exit(struct ccci_md *md);
-void ccci_ports_online(struct ccci_md *md, bool on);
+int ccci_ports_online(struct ccci_md *md, bool on);
 bool ccci_port_recv(struct ccci_md *md, const struct ccci_header *h,
 		    const void *pkt, size_t len);
-bool ccci_ports_ready(struct ccci_md *md);
 bool ccci_ports_ready(struct ccci_md *md);
 
 /* dpmaif.c */
@@ -568,7 +576,7 @@ void ccci_dpmaif_stop(struct ccci_md *md);
 void ccci_recv_control(struct ccci_md *md, const struct ccci_header *h,
 		       const void *pkt, size_t len);
 void ccci_ee_on_channel(struct ccci_md *md, unsigned int ch);
-void ccci_md_stop(struct ccci_md *md);
+int ccci_md_stop(struct ccci_md *md);
 void ccci_set_state(struct ccci_md *md, enum ccci_state state);
 
 /* the state's name, for logs and the debugfs dump */

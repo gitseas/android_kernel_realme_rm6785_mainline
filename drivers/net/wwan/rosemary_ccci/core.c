@@ -78,6 +78,9 @@ MODULE_PARM_DESC(stop_after,
 		 "the last stage this build runs: m0, m1, m2, m3 or m4 (default m4)");
 
 static const char *const state_names[] = {
+	[MD_STATE_IDLE] = "idle",
+	[MD_STATE_HELD] = "power-held",
+	[MD_STATE_STOPPING] = "stopping",
 	[MD_STATE_OFF] = "off",
 	[MD_STATE_BOOTING] = "booting",
 	[MD_STATE_HS1] = "handshake",
@@ -110,15 +113,28 @@ static int stage_limit(void)
 
 void ccci_set_state(struct ccci_md *md, enum ccci_state state)
 {
+	mutex_lock(&md->state_lock);
 	if (md->state == state)
-		return;
+		goto out;
+	if (READ_ONCE(md->stopping) && state != MD_STATE_STOPPING &&
+	    state != MD_STATE_OFF && state != MD_STATE_HELD)
+		goto out;
+	/* A delayed reply must not undo an exception or a stop. */
+	if (state == MD_STATE_READY && md->state != MD_STATE_HS1)
+		goto out;
+	if (state == MD_STATE_HS1 && md->state != MD_STATE_BOOTING)
+		goto out;
 	if (md->state == MD_STATE_READY)
 		ccci_ports_online(md, false);
-	md->state = state;
-	if (state == MD_STATE_READY)
-		ccci_ports_online(md, true);
+	if (state == MD_STATE_READY && ccci_ports_online(md, true)) {
+		ccci_ports_online(md, false);
+		state = MD_STATE_EXCEPTION;
+	}
+	WRITE_ONCE(md->state, state);
 	dev_info(md->dev, "state %s\n", state_names[state]);
 	sysfs_notify(&md->dev->kobj, NULL, "state");
+out:
+	mutex_unlock(&md->state_lock);
 }
 
 /* ---- clocks and the power sequence ------------------------------------ */
@@ -168,50 +184,61 @@ static void ap_mdsrc_req(struct ccci_md *md, bool on)
  * touching the rails while the domain is on: the clock can be asked for with the
  * domain live, the rails cannot.
  */
-static bool md_domain_is_on(struct ccci_md *md);
+static int md_domain_is_on(struct ccci_md *md);
 static void md_power_probe(struct ccci_md *md, const char *when);
 
-static void md_rails_cut(struct ccci_md *md)
+/* Do not force another consumer's rail off, even on loader handoff. */
+static int md_rails_cut(struct ccci_md *md)
 {
-	/*
-	 * force_disable(), not disable(): on the loader's boot this driver never took
-	 * a reference to the rails, so regulator_disable() would be an unbalanced put.
-	 * The bookkeeping is not the question here either -- the question is whether the
-	 * modem still has its supply, and after a stop the answer must be no.
-	 *
-	 * Called only with the domain already off: that is the only state the vendor
-	 * ever reaches its PMIC step in (md_cd_power_off() cuts the gate first,
-	 * mt6785/md_sys1_platform.c:809, and the PMIC step is :823-824).
-	 */
+	int ret;
+
 	if (!md->vmodem || !md->vsram_md)
-		return;
-	regulator_force_disable(md->vmodem);
-	regulator_force_disable(md->vsram_md);
-	md->rails_on = false;
+		return -ENODEV;
+	if (md->vmodem_held) {
+		ret = regulator_disable(md->vmodem);
+		if (ret)
+			return ret;
+		md->vmodem_held = false;
+	}
+	ret = regulator_is_enabled(md->vmodem);
+	if (ret)
+		return ret < 0 ? ret : -EBUSY;
+	if (md->vsram_held) {
+		ret = regulator_disable(md->vsram_md);
+		if (ret)
+			return ret;
+		md->vsram_held = false;
+	}
+	ret = regulator_is_enabled(md->vsram_md);
+	return ret > 0 ? -EBUSY : ret;
 }
 
 static int md_rails_prepare(struct ccci_md *md)
 {
 	int ret;
 
-	if (md->rails_on)
+	if (md->vmodem_held && md->vsram_held)
 		return 0;
+	if (md->vmodem_held || md->vsram_held)
+		return -EBUSY;
 	ret = regulator_set_voltage(md->vsram_md, VSRAM_MD_UV, VSRAM_MD_UV);
 	if (ret)
-		dev_warn(md->dev, "vsram_md voltage: %d\n", ret);
+		return dev_err_probe(md->dev, ret, "cannot set vsram_md voltage\n");
 	md_power_probe(md, "regulator_set_voltage(vsram_md)");
 	ret = regulator_enable(md->vsram_md);
 	if (ret)
 		return dev_err_probe(md->dev, ret, "vsram_md\n");
+	md->vsram_held = true;
 	md_power_probe(md, "regulator_enable(vsram_md)");
 	md->vmodem_uv = regulator_get_voltage(md->vmodem);
 	ret = regulator_enable(md->vmodem);
 	if (ret) {
-		regulator_disable(md->vsram_md);
+		if (!regulator_disable(md->vsram_md))
+			md->vsram_held = false;
 		return dev_err_probe(md->dev, ret, "vmodem\n");
 	}
 	md_power_probe(md, "regulator_enable(vmodem)");
-	md->rails_on = true;
+	md->vmodem_held = true;
 	return 0;
 }
 
@@ -353,24 +380,24 @@ static int md_power_seq_prepare(struct ccci_md *md)
 }
 
 /* the vendor's power-off: clock and rails, the gate already off by the caller */
-static void md_power_seq_release(struct ccci_md *md)
+static int md_power_seq_release(struct ccci_md *md)
 {
+	const u32 mask = BIT(7) | BIT(3) | BIT(4);
+	int ret = md_domain_is_on(md);
+
 	/*
-	 * The vendor's last two steps of the power-off, in its order: the 26 MHz
-	 * request, then the PMIC (md_cd_power_off(), mt6785/md_sys1_platform.c:813-824).
-	 * Both come after the gate by construction, so if the gate is still on these
-	 * steps are not reached at all -- the vendor never reaches them either, because
-	 * it waits for the bus-protect acknowledgement before (:1009-1042 of
-	 * clk-mt6785-pg.c).
+	 * MT6785 MD has three bus protect steps. An unreadable status
+	 * register, a partly powered gate or a missing ack is not OFF.
 	 */
-	if (md_domain_is_on(md)) {
-		dev_warn(md->dev,
-			 "supplies: not releasing the 26 MHz request or the rails while the md domain is on (PWR_STATUS %#x)\n",
-			 readl(md->spm + SPM_PWR_STATUS));
-		return;
-	}
+	if (ret)
+		return ret < 0 ? ret : -EBUSY;
+	if ((readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) & mask) != mask ||
+	    !(readl(md->infra + INFRA_TOPAXI_PROTECT_STA1_1) & BIT(6)))
+		return -EBUSY;
 	md_srcclkena_grant(md, false);
-	md_rails_cut(md);
+	if (readl(md->infra + INFRA_MD_SRCCLKENA) & 0xff)
+		return -EIO;
+	return md_rails_cut(md);
 }
 
 /*
@@ -654,12 +681,20 @@ static void md_domain_trace(struct ccci_md *md, const char *when)
 }
 
 /* the domain's own status bit, the one the vendor polls after power-on */
-static bool md_domain_is_on(struct ccci_md *md)
+static int md_domain_is_on(struct ccci_md *md)
 {
-	unsigned int sta = 0;
+	unsigned int a, b;
+	int ret;
 
-	regmap_read(md->spm_map, SPM_PWR_STATUS, &sta);
-	return sta & BIT(0);
+	ret = regmap_read(md->spm_map, SPM_PWR_STATUS, &a);
+	if (ret)
+		return ret;
+	ret = regmap_read(md->spm_map, SPM_PWR_STATUS_2ND, &b);
+	if (ret)
+		return ret;
+	if ((a ^ b) & BIT(0))
+		return -EAGAIN;
+	return !!(a & BIT(0));
 }
 
 /**
@@ -904,7 +939,7 @@ static void md_power_probe(struct ccci_md *md, const char *when)
 	dev_info(md->dev,
 		 "power after %-28s: md_bit=%u STA=%#x 2ND=%#x stats %#x/%#x%s%s\n",
 		 when, (u32)!!(sta & BIT(0)), sta, sta2, s0, s1,
-		 md->rails_on ? ", rails held by us" : ", rails the loader's",
+		 md->vmodem_held && md->vsram_held ? ", both rails held" : ", rails not both held",
 		 md->pm_held ? ", our PM ref held" : ", no PM ref");
 }
 
@@ -1300,11 +1335,14 @@ static int md_power_cycle(struct ccci_md *md)
 	prot = md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECTEN) : 0;
 	sta = md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) : 0;
 	md_ap_snapshot(md, "after clamp");
+	ret = md_domain_is_on(md);
+	if (ret < 0)
+		goto restore;
 	dev_info(md->dev,
 		 "clamp: waited %u ms, PROTECTEN %#x, PROTECT_STA1 %#x (bit 7 %u), md domain %s\n",
 		 md->clamp_wait_ms, prot, sta, (u32)!!(sta & BIT(7)),
-		 md_domain_is_on(md) ? "on" : "off");
-	if (md_domain_is_on(md)) {
+		 ret ? "on" : "off");
+	if (ret) {
 
 		/*
 		 * Two different failures end here, and the registers tell them apart --
@@ -1357,6 +1395,8 @@ static int md_power_cycle(struct ccci_md *md)
 			 * straight back, which is a real request for the power-off.
 			 */
 			md_pm_get(md);
+			if (!md->pm_held)
+				goto restore;
 			md_pm_put(md);
 			md_reset_state(md, "after the second clamp");
 			if (md_domain_is_on(md)) {
@@ -1373,7 +1413,9 @@ static int md_power_cycle(struct ccci_md *md)
 		}
 	}
 	md_step(md, "cycle: gate off");
-	md_power_seq_release(md);
+	ret = md_power_seq_release(md);
+	if (ret)
+		return ret;
 	md_step(md, "cycle: supplies off");
 	/* the vendor's last step of its power-off: gate the modem's clocks at the topckgen */
 	md_md_clk_mode(md, true);
@@ -1389,7 +1431,11 @@ static int md_power_cycle(struct ccci_md *md)
 	/* and its first step of the power-on: release them again */
 	md_md_clk_mode(md, false);
 	md_pm_get(md);
+	if (!md->pm_held)
+		goto restore;
 	md_clks(md, true);
+	if (!md->clks_on)
+		goto restore;
 	md_step(md, "cycle: gate on");
 	/*
 	 * Release the line only after the domain is back, so the modem starts from the
@@ -1399,7 +1445,7 @@ static int md_power_cycle(struct ccci_md *md)
 		reset_control_deassert(md->md_reset);
 		md_reset_state(md, "after deassert");
 	}
-	if (!md_domain_is_on(md)) {
+	if (md_domain_is_on(md) != 1) {
 		dev_err(md->dev, "the md domain did not come back on after the cycle\n");
 		return -EIO;
 	}
@@ -1446,23 +1492,34 @@ static int md_boot(struct ccci_md *md)
 		return 0;
 	}
 
+	if (!md->dp) {
+		dev_err(md->dev, "missing packet path, refusing MD boot\n");
+		return -ENODEV;
+	}
+
 	/*
 	 * Make sure modemd has opened its user ports before the modem is reset
 	 * and released, or the HS1 reply and the first NVRAM/RPC requests hit
 	 * closed ports and the modem asserts on its HS2 timeout.
 	 */
-	if (limit >= 4) {
+	{
 		int waited;
 
 		for (waited = 0; waited < 5000 && !ccci_ports_ready(md);
-		     waited += 10)
+		     waited += 10) {
+			if (READ_ONCE(md->stopping))
+				return -ECANCELED;
 			msleep(10);
+		}
+		if (READ_ONCE(md->stopping))
+			return -ECANCELED;
 		if (waited)
 			dev_info(md->dev, "waited %d ms for the modem's user ports\n",
 				 waited);
-		if (!ccci_ports_ready(md))
-			dev_warn(md->dev, "user ports still closed after %d ms, booting anyway\n",
-				 waited);
+		if (!ccci_ports_ready(md)) {
+			dev_err(md->dev, "user ports still closed, refusing MD boot\n");
+			return -ETIMEDOUT;
+		}
 	}
 
 	ccci_set_state(md, MD_STATE_BOOTING);
@@ -1494,8 +1551,10 @@ static int md_boot(struct ccci_md *md)
 	 * arrives.
 	 */
 	md_clks(md, true);
-	if (!md->clks_on)
+	if (!md->clks_on) {
+		ret = -EIO;
 		goto err_off;
+	}
 	md_step(md, "ccif_clocks_on");
 	/*
 	 * Look into the CCIF SRAM BEFORE the reset below wipes it. A modem the loader
@@ -1760,8 +1819,10 @@ static int md_boot(struct ccci_md *md)
 		 * one the cycle would later have to drop twice.
 		 */
 		md_pm_get(md);
-		if (!md->pm_held)
+		if (!md->pm_held) {
+			ret = -EIO;
 			goto err_seq;
+		}
 	}
 	if (hs1_pending) {
 		/*
@@ -1771,13 +1832,18 @@ static int md_boot(struct ccci_md *md)
 		 * cannot acknowledge the bus protection) are exactly what this path
 		 * avoids.
 		 */
+		if (READ_ONCE(md->stopping) || !ccci_ports_ready(md)) {
+			ret = -ECANCELED;
+			goto err_clk;
+		}
 		md_dump_state(md, "pending HS1");
 		md->first_boot = false;
+		ccci_set_state(md, MD_STATE_HS1);
+		md->ccif_irqs_on = true;
 		enable_irq(md->irq_ccif);
 		enable_irq(md->irq_ccif_exp);
 		md_wdt_irq(md, true);
 		ccci_send_runtime_data(md, &hs1_query);
-		ccci_set_state(md, MD_STATE_HS1);
 		dev_info(md->dev, "HS1 answered from the query the loader's modem left behind\n");
 		goto hs1_done;
 	}
@@ -1806,12 +1872,14 @@ static int md_boot(struct ccci_md *md)
 
 	/*
 	 * The data path starts after the block is reset and before the release (the
-	 * vendor is in BOOT_WAITING_FOR_HS1 here), and a modem without one never
-	 * reaches its second handshake -- so a failure is reported and the boot goes
-	 * on.
+	 * vendor is in BOOT_WAITING_FOR_HS1 here). A failed data path must
+	 * stop a normal boot before the CPU is released.
 	 */
-	if (ccci_dpmaif_start(md))
-		dev_warn(md->dev, "no packet data path\n");
+	ret = ccci_dpmaif_start(md);
+	if (ret) {
+		dev_err(md->dev, "packet data path failed: %d\n", ret);
+		goto err_clk;
+	}
 	md_step(md, "dpmaif_start");
 	md_power_probe(md, "ccci_dpmaif_start()");
 	md_dump_state(md, "before release");
@@ -1830,7 +1898,7 @@ static int md_boot(struct ccci_md *md)
 	 * write simply did not stick, which looked like a handshake failure 30 s
 	 * later.
 	 */
-	if (!md_domain_is_on(md)) {
+	if (md_domain_is_on(md) != 1) {
 		/*
 		 * With the domain off there is nothing to release into: say so and stop
 		 * before writing, because a write into an unpowered modem is silently
@@ -1839,6 +1907,10 @@ static int md_boot(struct ccci_md *md)
 		dev_err(md->dev, "the md domain is not powered: not writing the release\n");
 		ret = -EAGAIN;
 		goto err_seq;
+	}
+	if (READ_ONCE(md->stopping) || !ccci_ports_ready(md)) {
+		ret = -ECANCELED;
+		goto err_clk;
 	}
 	md_md_access(md, true);
 	before = readl(md->boot_vector);
@@ -1860,10 +1932,11 @@ static int md_boot(struct ccci_md *md)
 		dev_warn(md->dev,
 			 "MD_BOOT_VECTOR_EN did not stick (stock logs the same read-back, so 0 here is a measurement: either consumed earlier or not sampled)\n");
 	md->first_boot = false;
+	ccci_set_state(md, MD_STATE_HS1);
+	md->ccif_irqs_on = true;
 	enable_irq(md->irq_ccif);
 	enable_irq(md->irq_ccif_exp);
 	md_wdt_irq(md, true);
-	ccci_set_state(md, MD_STATE_HS1);
 	dev_info(md->dev, "MD released, waiting for the first handshake\n");
 
 	/*
@@ -1875,6 +1948,8 @@ static int md_boot(struct ccci_md *md)
 	for (int i = 0; i < HS1_TIMEOUT / HZ; i++) {
 		u32 s0 = 0, s1 = 0;
 
+		if (READ_ONCE(md->stopping))
+			return -ECANCELED;
 		if (wait_for_completion_timeout(&md->hs1, HZ))
 			goto hs1_got;
 		if (md->pll)
@@ -1911,7 +1986,9 @@ hs1_done:
 	/* HS2 comes after the modem has read its NVRAM through the file service */
 	deadline = jiffies + HS2_TIMEOUT;
 	while (!wait_for_completion_timeout(&md->hs2, HZ)) {
-		if (md->state == MD_STATE_EXCEPTION)
+		if (READ_ONCE(md->stopping))
+			return -ECANCELED;
+		if (READ_ONCE(md->state) == MD_STATE_EXCEPTION)
 			return 0;
 		if (time_before(deadline, READ_ONCE(md->last_fs) + 10 * HZ))
 			deadline = READ_ONCE(md->last_fs) + 10 * HZ;
@@ -1929,17 +2006,19 @@ err_clk:
 	ccci_dpmaif_stop(md);
 	md_clks(md, false);
 err_off:
-	ccci_set_state(md, MD_STATE_OFF);
 	return ret;
 }
 
 static void boot_work(struct work_struct *work)
 {
 	struct ccci_md *md = container_of(work, struct ccci_md, boot_work);
+	int ret = md_boot(md);
 
-	mutex_lock(&md->lock);
-	md_boot(md);
-	mutex_unlock(&md->lock);
+	if (ret && !READ_ONCE(md->stopping)) {
+		ccci_set_state(md, MD_STATE_EXCEPTION);
+		dev_err(md->dev, "modem boot failed: %d\n", ret);
+	}
+	atomic_set(&md->boot_claimed, 0);
 }
 
 void ccci_recv_control(struct ccci_md *md, const struct ccci_header *h,
@@ -2006,7 +2085,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 {
 	struct ccci_md *md = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%s\n", state_names[md->state]);
+	return sysfs_emit(buf, "%s\n", state_names[READ_ONCE(md->state)]);
 }
 static DEVICE_ATTR_RO(state);
 
@@ -2019,22 +2098,34 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 
 	if (ret)
 		return ret;
-	if (on) {
-		/*
-		 * modemd writes 1 if it saw OFF/EXCEPTION just before the boot
-		 * work started. While a boot is already running, ignore it so
-		 * a duplicate work item cannot reset a modem that just reached
-		 * ready.
-		 */
-		if (READ_ONCE(md->state) != MD_STATE_BOOTING &&
-		    READ_ONCE(md->state) != MD_STATE_HS1)
-			queue_work(system_long_wq, &md->boot_work);
+	/*
+	 * Only commands take this lock. The worker never takes it, so a
+	 * concurrent stop can cancel queued work or wait for a running boot.
+	 */
+	mutex_lock(&md->lock);
+	if (md->detached || !md->ports || md->no_boot_info || stage_limit() < 2) {
+		ret = -ENODEV;
+	} else if (!on) {
+		ret = ccci_md_stop(md);
+	} else if (!md->dp) {
+		ret = -ENODEV;
+	} else if (READ_ONCE(md->state) != MD_STATE_IDLE &&
+		   READ_ONCE(md->state) != MD_STATE_OFF) {
+		ret = -EBUSY;
+	} else if (!ccci_ports_ready(md)) {
+		ret = -EAGAIN;
+	} else if (atomic_xchg(&md->boot_claimed, 1)) {
+		ret = -EALREADY;
 	} else {
-		cancel_work_sync(&md->boot_work);
-		mutex_lock(&md->lock);
-		ccci_md_stop(md);
-		mutex_unlock(&md->lock);
+		WRITE_ONCE(md->stopping, false);
+		if (!queue_work(system_long_wq, &md->boot_work)) {
+			atomic_set(&md->boot_claimed, 0);
+			ret = -EBUSY;
+		}
 	}
+	mutex_unlock(&md->lock);
+	if (ret)
+		return ret;
 	return count;
 }
 static DEVICE_ATTR_WO(boot);
@@ -2088,6 +2179,11 @@ static int md_request_irqs(struct ccci_md *md)
 					 md);
 }
 
+static void md_pm_release(void *data)
+{
+	md_pm_put(data);
+}
+
 static int rosemary_ccci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2100,7 +2196,11 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	md->dev = dev;
 	md->first_boot = true;
+	md->state = MD_STATE_IDLE;
+	atomic_set(&md->boot_claimed, 0);
 	mutex_init(&md->lock);
+	mutex_init(&md->state_lock);
+	mutex_init(&md->tx_gate);
 	init_completion(&md->hs1);
 	init_completion(&md->hs2);
 	for (i = 0; i < CCIF_QUEUES; i++)
@@ -2121,9 +2221,14 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot power the md domain\n");
 	md->pm_held = true;
+	ret = devm_add_action_or_reset(dev, md_pm_release, md);
+	if (ret)
+		return ret;
 	md_domain_trace(md, "probe after get");
 	md_loader_state(md, "probe");
-	regmap_read(md->spm_map, SPM_PWR_STATUS, &status);
+	ret = regmap_read(md->spm_map, SPM_PWR_STATUS, &status);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot read md power status\n");
 	/*
 	 * The reference is HELD from here until the modem is stopped, on purpose.
 	 *
@@ -2143,10 +2248,6 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	 */
 	dev_info(dev, "rosemary_ccci: M0 md power status %u (reference held until stop)\n",
 		 (u32)(status & BIT(0)));
-	/* BIT() is unsigned long, so the expression is narrowed for the format */
-	dev_info(dev, "rosemary_ccci: M0 md power status %u\n",
-		 (u32)(status & BIT(0)));
-
 	if (stage_limit() < 1)
 		return 0;
 
@@ -2246,8 +2347,8 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 
 	/*
 	 * Do not auto-start the modem from probe(): userspace (rosemary-modemd)
-	 * must open /dev/ccci_fs and /dev/ccci_rpc first, then write "1" to the
-	 * sysfs "boot" attribute. Writing "0" calls ccci_md_stop() cleanly.
+	 * must open all four service ports before requesting a boot.
+	 * A stop request may fail if hardware power-off is unconfirmed.
 	 */
 	/* The modem is the AP's wakeup path for cellular, and CONN likewise for Wi-Fi. */
 	device_init_wakeup(dev, true);
@@ -2271,61 +2372,59 @@ MODULE_DEVICE_TABLE(of, rosemary_ccci_of_match);
  * then the 26 MHz request and the rails go, in the vendor's power-off order with
  * the gate already off (mt6785/md_sys1_platform.c:809-828).
  */
-void ccci_md_stop(struct ccci_md *md)
+int ccci_md_stop(struct ccci_md *md)
 {
-	/*
-	 * The one put that gives the driver's reference back. The rails and the clock
-	 * request follow, in the vendor's order (md_cd_power_off(),
-	 * mt6785/md_sys1_platform.c:809-828), which leaves the modem in the state a
-	 * cold boot presents to the loader: MTCMOS off, PWR_ON 0, the external buck
-	 * isolated, PWR_RST_B low -- the state the loader powers up from itself on
-	 * every boot ("MD1 MTCMOS power on done!" in our own LK log). Whether the gate
-	 * really moved is printed, because it is the one fact the next boot depends on.
-	 */
-	/* the vendor's pre-stop, first thing (md_cd_pre_stop(), modem_sys1.c:496) */
-	md_wdt_irq(md, false);
-	/* and its state at the power-off: no hif clocks, no AP source request (plan §2j) */
-	md_clks(md, false);
-	dev_info(md->dev,
-		 "stop: AP_MDSRC_REQ %#x (request %u ack %u), CCIF clocks %s (%u on / %u off), PCM_REG13_DATA %#x\n",
-		 readl(md->spm + SPM_AP_MDSRC_REQ),
-		 (u32)!!(readl(md->spm + SPM_AP_MDSRC_REQ) & BIT(0)),
-		 (u32)!!(readl(md->spm + SPM_AP_MDSRC_REQ) & SPM_AP_MDSRC_ACK),
-		 md->clks_on ? "on" : "off", md->clk_on_count, md->clk_off_count,
-		 readl(md->spm + SPM_PCM_REG13_DATA));
-	{
-		ktime_t t0 = ktime_get();
+	ktime_t t0;
+	int ret;
 
+	WRITE_ONCE(md->stopping, true);
+	cancel_work_sync(&md->boot_work);
+	atomic_set(&md->boot_claimed, 0);
+	if (READ_ONCE(md->state) == MD_STATE_OFF)
+		return 0;
+	if (!md->ports) {
+		/* M0 or missing boot information: no IRQs, no usable mappings. */
 		md_pm_put(md);
-		md->clamp_wait_ms = ktime_ms_delta(ktime_get(), t0);
+		return -ENODEV;
 	}
-	dev_info(md->dev,
-		 "stop 1/3 gate: the md domain is %s (PWR_STATUS %#x), waited %u ms, PROTECT_STA1 %#x (bit 7 %u)\n",
-		 md_domain_is_on(md) ? "STILL ON" : "off",
-		 readl(md->spm + SPM_PWR_STATUS), md->clamp_wait_ms,
-		 md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) : 0,
-		 md->infra ? (u32)!!(readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) & BIT(7)) : 0);
-	if (md_domain_is_on(md)) {
-		/*
-		 * The clamp is the step that can refuse, and the vendor's order has
-		 * nothing after it that makes sense without it: cutting the rails under a
-		 * live domain is the one thing neither tree ever does. So stop here, say
-		 * exactly why, and leave them alone.
-		 */
-		dev_warn(md->dev,
-			 "stop: the clamp was not acknowledged (PROTECTEN %#x, PROTECT_STA %#x), so the 26 MHz request and the rails are left alone -- the loader will find a running modem\n",
-			 md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECTEN) : 0,
-			 md->infra ? readl(md->infra + INFRA_TOPAXI_PROTECT_STA1) : 0);
-	} else {
-		md_srcclkena_grant(md, false);
-		dev_info(md->dev, "stop 2/3 26 MHz request: released (INFRA_MD_SRCCLKENA %#x)\n",
-			 readl(md->infra + INFRA_MD_SRCCLKENA));
-		md_rails_cut(md);
-		dev_info(md->dev, "stop 3/3 supplies: vmodem and vsram_md cut, so the loader starts a fresh modem on the next boot\n");
+
+	ccci_set_state(md, MD_STATE_STOPPING);
+	if (md->wdt_irq_on) {
+		md_wdt_irq(md, false);
+		synchronize_irq(md->irq_wdt);
 	}
+	if (md->ccif_irqs_on) {
+		disable_irq(md->irq_ccif);
+		disable_irq(md->irq_ccif_exp);
+		md->ccif_irqs_on = false;
+	}
+	cancel_work_sync(&md->rx_work);
 	ccci_dpmaif_stop(md);
+	/* Wait for any writer past its stopping check to leave the ring. */
+	mutex_lock(&md->tx_gate);
 	md_clks(md, false);
+	mutex_unlock(&md->tx_gate);
+	t0 = ktime_get();
+	md_pm_put(md);
+	md->clamp_wait_ms = ktime_ms_delta(ktime_get(), t0);
+	ret = md_power_seq_release(md);
+	if (ret) {
+		dev_warn(md->dev, "modem power-off unconfirmed after %u ms: %d\n",
+			 md->clamp_wait_ms, ret);
+		ccci_set_state(md, MD_STATE_HELD);
+		return ret;
+	}
+	md->first_boot = false;
 	ccci_set_state(md, MD_STATE_OFF);
+	return 0;
+}
+
+static void md_detach(struct ccci_md *md)
+{
+	mutex_lock(&md->lock);
+	md->detached = true;
+	ccci_md_stop(md);
+	mutex_unlock(&md->lock);
 }
 
 /**
@@ -2356,7 +2455,7 @@ static void rosemary_ccci_shutdown(struct platform_device *pdev)
 	if (!md)
 		return;
 	dev_info(md->dev, "shutdown: powering the modem off for the next kernel\n");
-	ccci_md_stop(md);
+	md_detach(md);
 }
 
 static void rosemary_ccci_remove(struct platform_device *pdev)
@@ -2374,8 +2473,11 @@ static void rosemary_ccci_remove(struct platform_device *pdev)
 	 * "sysfs: cannot create duplicate filename '/class/ccci'" (-EEXIST), so the
 	 * driver could not be reloaded after a single rmmod.
 	 */
+	md_detach(md);
+	if (!md->ports)
+		return;
+	device_init_wakeup(md->dev, false);
 	rosemary_ccci_debugfs_remove(md);
-	ccci_md_stop(md);
 	rosemary_ccci_dpmaif_exit(md);
 	ccci_ports_exit(md);
 }

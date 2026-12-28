@@ -168,7 +168,12 @@ static int send_wait(struct ccci_md *md, struct ccci_port *port, void *pkt,
 	int ret, tries = 0;
 
 	for (;;) {
-		ret = ccci_send_raw(md, port->txq, pkt, len);
+		mutex_lock(&md->tx_gate);
+		if (READ_ONCE(md->stopping))
+			ret = -ESHUTDOWN;
+		else
+			ret = ccci_send_raw(md, port->txq, pkt, len);
+		mutex_unlock(&md->tx_gate);
 		if (ret != -EAGAIN || !block || ++tries > 1000)
 			return ret;
 		usleep_range(1000, 2000);	/* ring full: the modem is behind */
@@ -203,8 +208,8 @@ static ssize_t port_write(struct file *file, const char __user *buf,
 	 * talk: that is the order the modem expects (it reads its NVRAM before
 	 * it reports the second handshake).
 	 */
-	if (md->state != MD_STATE_READY &&
-	    !(md->state == MD_STATE_HS1 &&
+	if (READ_ONCE(md->state) != MD_STATE_READY &&
+	    !(READ_ONCE(md->state) == MD_STATE_HS1 &&
 	      (port->tx_ch == CCCI_FS_TX || port->tx_ch == CCCI_RPC_TX)))
 		return -ENODEV;
 	if (port->user_header) {
@@ -316,7 +321,7 @@ static int wwan_tx(struct wwan_port *wp, struct sk_buff *skb)
 	 * wwan_port_fops_write() and the GNSS write path), so only a
 	 * successful transmit consumes it here.
 	 */
-	if (port->md->state != MD_STATE_READY)
+	if (READ_ONCE(port->md->state) != MD_STATE_READY)
 		return -ENODEV;
 	h = kmalloc(sizeof(*h) + CCCI_MTU, GFP_KERNEL);
 	if (!h)
@@ -340,9 +345,9 @@ static const struct wwan_port_ops wwan_ops = {
 };
 
 /* create or remove the WWAN ports as the modem becomes ready or leaves it */
-void ccci_ports_online(struct ccci_md *md, bool on)
+int ccci_ports_online(struct ccci_md *md, bool on)
 {
-	int i;
+	int i, ret = 0;
 
 	mutex_lock(&md->ports_lock);
 	for (i = 0; i < md->num_ports; i++) {
@@ -359,12 +364,14 @@ void ccci_ports_online(struct ccci_md *md, bool on)
 		port->wwan = wwan_create_port(md->dev, port_cfg[i].wwan,
 					      &wwan_ops, NULL, port);
 		if (IS_ERR(port->wwan)) {
+			ret = PTR_ERR(port->wwan);
 			dev_err(md->dev, "%s: WWAN port: %pe\n", port->name,
 				port->wwan);
 			port->wwan = NULL;
 		}
 	}
 	mutex_unlock(&md->ports_lock);
+	return ret;
 }
 
 static void port_destroy(struct ccci_md *md, int i)

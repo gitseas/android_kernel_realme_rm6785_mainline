@@ -463,7 +463,8 @@ static netdev_tx_t link_xmit(struct sk_buff *skb, struct net_device *ndev)
 	u32 i, j, len;
 	dma_addr_t addr;
 
-	if (!READ_ONCE(dp->running) || skb_linearize(skb) ||
+	if (!READ_ONCE(dp->running) || READ_ONCE(dp->md->stopping) ||
+	    READ_ONCE(dp->md->state) != MD_STATE_READY || skb_linearize(skb) ||
 	    skb->len > LINK_MTU_MAX)
 		goto drop;
 	len = skb->len;
@@ -472,6 +473,13 @@ static netdev_tx_t link_xmit(struct sk_buff *skb, struct net_device *ndev)
 		goto drop;
 
 	spin_lock_bh(&dp->tx_lock);
+	/* Stop may have drained the ring while this packet was mapped. */
+	if (!READ_ONCE(dp->running) || READ_ONCE(dp->md->stopping) ||
+	    READ_ONCE(dp->md->state) != MD_STATE_READY) {
+		spin_unlock_bh(&dp->tx_lock);
+		dma_unmap_single(dp->dev, addr, len, DMA_TO_DEVICE);
+		goto drop;
+	}
 	if (DRB_ENTRIES - 1 - ring_used(dp->drb_rel, dp->drb_wr, DRB_ENTRIES) < 2) {
 		netif_tx_stop_queue(netdev_get_tx_queue(ndev, 0));
 		spin_unlock_bh(&dp->tx_lock);
@@ -575,7 +583,8 @@ static int link_open(struct net_device *ndev)
 	struct dpmaif_link *l = wwan_netdev_drvpriv(ndev);
 	struct ccci_dpmaif *dp = l->dp;
 
-	if (!READ_ONCE(dp->running))
+	if (!READ_ONCE(dp->running) || READ_ONCE(dp->md->stopping) ||
+	    READ_ONCE(dp->md->state) != MD_STATE_READY)
 		return -ENODEV;
 	netif_carrier_on(ndev);
 	netif_tx_start_all_queues(ndev);
@@ -959,7 +968,10 @@ static int dpmaif_probe_one(struct ccci_md *md, struct platform_device *pdev)
 	if (!dp->napi_dev)
 		return -ENOMEM;
 	netif_napi_add(dp->napi_dev, &dp->napi, dpmaif_poll);
-	ret = wwan_register_ops(dev, &dpmaif_wwan_ops, dp, 0);
+	/* WWAN groups control and data ports by parent, not by link name.
+	 * Keep DPMAIF's own device for DMA, registers, clocks and IRQs.
+	 */
+	ret = wwan_register_ops(md->dev, &dpmaif_wwan_ops, dp, 0);
 	if (ret) {
 		netif_napi_del(&dp->napi);
 		free_netdev(dp->napi_dev);
@@ -983,21 +995,39 @@ int rosemary_ccci_dpmaif_init(struct ccci_md *md)
 	of_node_put(np);
 	if (!pdev)
 		return -ENODEV;
+	/*
+	 * of_find_device_by_node gives us another platform device. Its
+	 * devm allocations outlive this modem driver unless released as a
+	 * group. Keep its reference until the group is released on detach.
+	 */
+	if (!devres_open_group(&pdev->dev, md, GFP_KERNEL)) {
+		put_device(&pdev->dev);
+		return -ENOMEM;
+	}
 	ret = dpmaif_probe_one(md, pdev);
-	put_device(&pdev->dev);
-	return ret;
+	if (ret) {
+		devres_release_group(&pdev->dev, md);
+		put_device(&pdev->dev);
+		return ret;
+	}
+	devres_close_group(&pdev->dev, md);
+	return 0;
 }
 
 void rosemary_ccci_dpmaif_exit(struct ccci_md *md)
 {
 	struct ccci_dpmaif *dp = md->dp;
+	struct device *dev;
 
 	if (!dp)
 		return;
-	wwan_unregister_ops(dp->dev);
+	dev = dp->dev;
+	wwan_unregister_ops(md->dev);
 	netif_napi_del(&dp->napi);
 	free_netdev(dp->napi_dev);
 	rx_free_bufs(dp);
 	tx_free_all(dp);
 	md->dp = NULL;
+	devres_release_group(dev, md);
+	put_device(dev);
 }
