@@ -52,6 +52,9 @@ properties:
   interrupts:
     maxItems: 1
 
+  "#sound-dai-cells":
+    const: 1
+
   interrupt-controller: true
 
   "#interrupt-cells":
@@ -62,10 +65,15 @@ properties:
 
   rtc:
     type: object
-    $ref: /schemas/rtc/rtc.yaml#
+    allOf:
+      - $ref: /schemas/rtc/rtc.yaml#
+      - $ref: /schemas/power/reset/reboot-mode.yaml#
     unevaluatedProperties: false
     description:
-      MT6397 Real Time Clock.
+      MT6397 Real Time Clock. As a reboot-mode provider, each mode-<name> value
+      is written to the RTC_PDN1 spare bits that the boot loader reads on the
+      next boot, for example 0x2000 (bit 13) for the boot loader's fastboot
+      mode. Only bit 13 is accepted.
 
     properties:
       compatible:
@@ -127,6 +135,11 @@ properties:
   adc:
     type: object
     $ref: /schemas/iio/adc/mediatek,mt6359-auxadc.yaml#
+    unevaluatedProperties: false
+
+  gauge:
+    type: object
+    $ref: /schemas/power/supply/mediatek,mt6359-gauge.yaml#
     unevaluatedProperties: false
 
   audio-codec:
@@ -260,6 +273,14 @@ properties:
 
       '#power-domain-cells':
         const: 0
+
+  accdet:
+    type: object
+    $ref: /schemas/sound/mediatek,mt6359-accdet.yaml#
+    unevaluatedProperties: false
+    description: |
+      Accessory (headset) detection of the MT6359. The codec's sound card
+      reaches it through this node.
 
   pinctrl:
     type: object

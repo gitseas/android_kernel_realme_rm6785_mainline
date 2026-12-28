@@ -87,6 +87,10 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	rate = clk_get_rate(pfdev->clock);
 	dev_info(pfdev->base.dev, "clock rate = %lu\n", rate);
 
+	err = panfrost_devfreq_prepare(pfdev);
+	if (err)
+		return err;
+
 	err = clk_prepare(pfdev->clock);
 	if (err)
 		return err;
@@ -572,7 +576,11 @@ static int panfrost_device_resume(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
-	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF)) {
+	if (pfdev->pfdevfreq.sram) {
+		ret = panfrost_devfreq_restore(pfdev);
+		if (ret)
+			return ret;
+	} else if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF)) {
 		unsigned long freq = pfdev->pfdevfreq.fast_rate;
 		struct dev_pm_opp *opp;
 
@@ -593,13 +601,18 @@ static int panfrost_device_resume(struct device *dev)
 	if (ret)
 		goto err_resume;
 
+	if (pfdev->pfdevfreq.sram) {
+		mutex_lock(&pfdev->pfdevfreq.devfreq->lock);
+		pfdev->pfdevfreq.frozen = false;
+		mutex_unlock(&pfdev->pfdevfreq.devfreq->lock);
+	}
 	return 0;
 
 err_resume:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS))
 		panfrost_clks_disable(pfdev, false);
 err_clk:
-	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
+	if (!pfdev->pfdevfreq.sram && pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
 		dev_pm_opp_set_opp(dev, NULL);
 	return ret;
 }
@@ -613,10 +626,16 @@ static int panfrost_device_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
+	if (pfdev->pfdevfreq.sram) {
+		mutex_lock(&pfdev->pfdevfreq.devfreq->lock);
+		pfdev->pfdevfreq.frozen = true;
+		mutex_unlock(&pfdev->pfdevfreq.devfreq->lock);
+	}
+
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS))
 		panfrost_clks_disable(pfdev, false);
 
-	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
+	if (!pfdev->pfdevfreq.sram && pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
 		dev_pm_opp_set_opp(dev, NULL);
 
 	return 0;

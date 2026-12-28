@@ -77,6 +77,49 @@
 
 /* Test Pattern Control */
 #define IMX355_REG_TEST_PATTERN		CCI_REG16(0x0600)
+
+/*
+ * The sensor's own test pattern, forced at stream on when this is set: -1 leaves the choice to the
+ * V4L2_CID_TEST_PATTERN control, 0 is off, 1 solid colour, 2 colour bars, 3 grey bars, 4 PN9
+ * (imx355_test_pattern_menu). It is the one way to make the sensor transmit a known picture
+ * whatever its mode and pixel array do.
+ */
+static int test_pattern = -1;
+module_param(test_pattern, int, 0644);
+
+/*
+ * Program the vendor's own init + preview tables instead of mainline's setup, for a trial that asks
+ * whether the mode/PLL difference the logs show is what keeps the transmitter silent. Nothing else is
+ * written in this mode: no PLL words, no VTS/HTS computed by this driver, and no write to 0x3050 (which
+ * this driver never writes anyway - the 3 the log shows is the chip's own value).
+ */
+/*
+ * Runtime override of the sensor's lane mode (0x0114 = lanes - 1, four lanes by default from the
+ * device tree's data-lanes). 0 keeps the device tree's value, 1..4 force that many lanes, so a host
+ * lane mask can be matched to the sensor's within one boot instead of a rebuild.
+ */
+static int sensor_lanes;
+module_param(sensor_lanes, int, 0644);
+MODULE_PARM_DESC(sensor_lanes,
+		 "force the sensor's MIPI lane count in 0x0114: 0 = device tree, 1..4 = that many");
+
+/*
+ * The 0x30xx block a trial may want written: 0 = leave the chip's reset values, 1 = write the
+ * vendor's zvhdr_off values (all zeros) over them, 2 = also write 0x3050 = 0. Read at every stream
+ * start, so a sweep can walk it without a rebuild.
+ */
+static int tx_block;
+module_param(tx_block, int, 0644);
+MODULE_PARM_DESC(tx_block,
+		 "0 = leave 0x30xx, 1 = write the zvhdr_off zeros, 2 = also 0x3050 = 0");
+
+static int vendor_mode;
+module_param(vendor_mode, int, 0644);
+MODULE_PARM_DESC(vendor_mode,
+		 "1 = program the vendor init and preview register tables instead of mainline's mode setup");
+
+MODULE_PARM_DESC(test_pattern,
+		 "force the sensor test pattern at stream on: -1 = leave the control alone, 0..4 = force");
 #define IMX355_TEST_PATTERN_DISABLED		0
 #define IMX355_TEST_PATTERN_SOLID_COLOR		1
 #define IMX355_TEST_PATTERN_COLOR_BARS		2
@@ -804,6 +847,66 @@ static int imx355_entity_init_state(struct v4l2_subdev *subdev,
 }
 
 /* Start streaming */
+
+/*
+ * The stock HAL's own register tables for this module, copied whole from the vendor driver
+ * (los-mt6785, drivers/misc/mediatek/imgsensor/src/mt6785/imx355ofilm_mipi_raw/
+ * imx355ofilmmipiraw_Sensor.c): addr_data_pair_init_imx355ofilm (37 pairs) followed by
+ * addr_data_pair_preview_imx355ofilm (53 pairs) - what its sensor_init() and preview path write
+ * when a camera app previews on rosemary. They differ from mainline's setup in exactly the words the
+ * trials printed side by side: 0x0820 (2016 Mb/s against our 2880), 0x030d, 0x030e, VTS 0x0e4c
+ * (ours 0x0a37), HTS 0x072c (ours 0x0e58).
+ */
+static const struct cci_reg_sequence imx355_vendor_preview_regs[] = {
+	{ CCI_REG8(0x0136), 0x18 }, { CCI_REG8(0x0137), 0x00 },
+	{ CCI_REG8(0x4348), 0x16 }, { CCI_REG8(0x4350), 0x19 },
+	{ CCI_REG8(0x4408), 0x0a }, { CCI_REG8(0x440c), 0x0b },
+	{ CCI_REG8(0x4411), 0x5f }, { CCI_REG8(0x4412), 0x2c },
+	{ CCI_REG8(0x4623), 0x00 }, { CCI_REG8(0x462c), 0x0f },
+	{ CCI_REG8(0x462d), 0x00 }, { CCI_REG8(0x462e), 0x00 },
+	{ CCI_REG8(0x4684), 0x54 }, { CCI_REG8(0x480a), 0x07 },
+	{ CCI_REG8(0x4908), 0x07 }, { CCI_REG8(0x4909), 0x07 },
+	{ CCI_REG8(0x490d), 0x0a }, { CCI_REG8(0x491e), 0x0f },
+	{ CCI_REG8(0x4921), 0x06 }, { CCI_REG8(0x4923), 0x28 },
+	{ CCI_REG8(0x4924), 0x28 }, { CCI_REG8(0x4925), 0x29 },
+	{ CCI_REG8(0x4926), 0x29 }, { CCI_REG8(0x4927), 0x1f },
+	{ CCI_REG8(0x4928), 0x20 }, { CCI_REG8(0x4929), 0x20 },
+	{ CCI_REG8(0x492a), 0x20 }, { CCI_REG8(0x492c), 0x05 },
+	{ CCI_REG8(0x492d), 0x06 }, { CCI_REG8(0x492e), 0x06 },
+	{ CCI_REG8(0x492f), 0x06 }, { CCI_REG8(0x4930), 0x03 },
+	{ CCI_REG8(0x4931), 0x04 }, { CCI_REG8(0x4932), 0x04 },
+	{ CCI_REG8(0x4933), 0x05 }, { CCI_REG8(0x595e), 0x01 },
+	{ CCI_REG8(0x5963), 0x01 },
+	/* addr_data_pair_preview_imx355ofilm */
+	{ CCI_REG8(0x0100), 0x00 }, { CCI_REG8(0x0112), 0x0a },
+	{ CCI_REG8(0x0113), 0x0a }, { CCI_REG8(0x0114), 0x03 },
+	{ CCI_REG8(0x0342), 0x07 }, { CCI_REG8(0x0343), 0x2c },
+	{ CCI_REG8(0x0340), 0x0e }, { CCI_REG8(0x0341), 0x4c },
+	{ CCI_REG8(0x0344), 0x00 }, { CCI_REG8(0x0345), 0x00 },
+	{ CCI_REG8(0x0346), 0x00 }, { CCI_REG8(0x0347), 0x00 },
+	{ CCI_REG8(0x0348), 0x0c }, { CCI_REG8(0x0349), 0xcf },
+	{ CCI_REG8(0x034a), 0x09 }, { CCI_REG8(0x034b), 0x9f },
+	{ CCI_REG8(0x0220), 0x00 }, { CCI_REG8(0x0222), 0x01 },
+	{ CCI_REG8(0x0900), 0x01 }, { CCI_REG8(0x0901), 0x22 },
+	{ CCI_REG8(0x0902), 0x00 }, { CCI_REG8(0x034c), 0x06 },
+	{ CCI_REG8(0x034d), 0x68 }, { CCI_REG8(0x034e), 0x04 },
+	{ CCI_REG8(0x034f), 0xd0 }, { CCI_REG8(0x0301), 0x05 },
+	{ CCI_REG8(0x0303), 0x01 }, { CCI_REG8(0x0305), 0x02 },
+	{ CCI_REG8(0x0306), 0x00 }, { CCI_REG8(0x0307), 0x78 },
+	{ CCI_REG8(0x030b), 0x01 }, { CCI_REG8(0x030d), 0x04 },
+	{ CCI_REG8(0x030e), 0x00 }, { CCI_REG8(0x030f), 0x54 },
+	{ CCI_REG8(0x0310), 0x00 }, { CCI_REG8(0x0700), 0x00 },
+	{ CCI_REG8(0x0701), 0x10 }, { CCI_REG8(0x0820), 0x07 },
+	{ CCI_REG8(0x0821), 0xe0 }, { CCI_REG8(0x3088), 0x04 },
+	{ CCI_REG8(0x6813), 0x01 }, { CCI_REG8(0x6835), 0x00 },
+	{ CCI_REG8(0x6836), 0x00 }, { CCI_REG8(0x6837), 0x02 },
+	{ CCI_REG8(0x684d), 0x00 }, { CCI_REG8(0x684e), 0x00 },
+	{ CCI_REG8(0x684f), 0x02 }, { CCI_REG8(0x0202), 0x0e },
+	{ CCI_REG8(0x0203), 0x42 }, { CCI_REG8(0x0204), 0x00 },
+	{ CCI_REG8(0x0205), 0x00 }, { CCI_REG8(0x020e), 0x01 },
+	{ CCI_REG8(0x020f), 0x00 },
+};
+
 static int imx355_start_streaming(struct imx355 *imx355)
 {
 	const struct v4l2_mbus_framefmt *fmt;
@@ -814,6 +917,9 @@ static int imx355_start_streaming(struct imx355 *imx355)
 	u64 link_bitrate;
 	u8 binning_mode;
 	int ret = 0;
+
+	if (vendor_mode)
+		goto vendor_tail;
 
 	/* Global Setting */
 	cci_multi_reg_write(imx355->regmap, imx355_global_regs,
@@ -859,7 +965,8 @@ static int imx355_start_streaming(struct imx355 *imx355)
 
 	/* Set MIPI configuration */
 	cci_write(imx355->regmap, IMX355_REG_LANE_SEL,
-		  imx355->hwcfg->num_lanes - 1, &ret);
+		  (sensor_lanes >= 1 && sensor_lanes <= 4 ?
+		   sensor_lanes : imx355->hwcfg->num_lanes) - 1, &ret);
 
 	link_bitrate = imx355->link_freq->qmenu_int[imx355->link_freq->val] *
 		       imx355->hwcfg->num_lanes * 2;
@@ -877,6 +984,53 @@ static int imx355_start_streaming(struct imx355 *imx355)
 	/* Apply customized values from user */
 	if (!ret)
 		ret = __v4l2_ctrl_handler_setup(imx355->sd.ctrl_handler);
+
+	/*
+	 * A pattern the sensor generates itself, so a trial can separate "the mode or the pixel array
+	 * is wrong" from "nothing reaches the receiver". Forced from the module parameter when one is
+	 * given, otherwise the V4L2_CID_TEST_PATTERN control decides, as before.
+	 */
+	if (test_pattern >= 0) {
+		cci_write(imx355->regmap, IMX355_REG_TEST_PATTERN, test_pattern, &ret);
+		dev_info(imx355->dev, "test pattern forced to %d\n", test_pattern);
+	}
+
+vendor_tail:
+	/*
+	 * The vendor's own tables where mainline's setup would have been (or, on the normal path, where
+	 * its values already stand): the last step before the streaming bit either way.
+	 */
+	if (vendor_mode) {
+		cci_multi_reg_write(imx355->regmap, imx355_vendor_preview_regs,
+				    ARRAY_SIZE(imx355_vendor_preview_regs), &ret);
+		dev_info(imx355->dev,
+			 "vendor mode: %zu vendor registers written, no own PLL, no 0x3050 write\n",
+			 ARRAY_SIZE(imx355_vendor_preview_regs));
+	}
+
+	/*
+	 * The 0x30xx block: the only vendor-table values this driver still never writes are the ZVHDR
+	 * ones - 0x30b4..0x30bc = 0x01 in addr_data_pair_imx355ofilm_zvhdr_on and 0x00 in _zvhdr_off,
+	 * 0x30c6/0x30c7 = 0x00. If the chip's reset value for those is the HDR arrangement, the sensor
+	 * may count frames while its MIPI output is split in a way no receiver of ours expects.
+	 * tx_block=1 writes the zvhdr_off values (all zeros) explicitly; tx_block=2 additionally writes
+	 * 0x3050 = 0, which no vendor table writes either and whose 0x03 readback may be a reset value
+	 * that means something (the lead's open question) - this is how that gets answered, by trying it.
+	 */
+	if (tx_block >= 1) {
+		u64 v = 0;
+		unsigned int i;
+
+		for (i = 0xb4; i <= 0xbc; i++)
+			cci_write(imx355->regmap, CCI_REG8(0x30u + i), 0x00, &ret);
+		cci_write(imx355->regmap, CCI_REG8(0x30c6), 0x00, &ret);
+		cci_write(imx355->regmap, CCI_REG8(0x30c7), 0x00, &ret);
+		if (tx_block >= 2)
+			cci_write(imx355->regmap, CCI_REG8(0x3050), 0x00, &ret);
+		cci_read(imx355->regmap, CCI_REG8(0x30b4), &v, NULL);
+		dev_info(imx355->dev, "tx block: zvhdr_off zeros written (0x30b4 reads 0x%02llx)%s\n",
+			 v, tx_block >= 2 ? ", 0x3050 = 0" : "");
+	}
 
 	cci_write(imx355->regmap, IMX355_REG_MODE_SELECT, IMX355_MODE_STREAMING,
 		  &ret);
@@ -900,7 +1054,11 @@ static int imx355_set_stream(struct v4l2_subdev *sd, int enable)
 	state = v4l2_subdev_lock_and_get_active_state(sd);
 
 	if (enable) {
-		ret = pm_runtime_resume_and_get(imx355->dev);
+		dev_info(imx355->dev, "stream %s: %u lanes, link freq %lld Hz\n",
+		 enable ? "on" : "off", imx355->hwcfg->num_lanes,
+		 imx355->hwcfg->link_freq_menu);
+
+	ret = pm_runtime_resume_and_get(imx355->dev);
 		if (ret < 0)
 			goto err_unlock;
 
@@ -933,23 +1091,6 @@ err_unlock:
 }
 
 /* Verify chip ID */
-static int imx355_identify_module(struct imx355 *imx355)
-{
-	int ret;
-	u64 val;
-
-	ret = cci_read(imx355->regmap, IMX355_REG_CHIP_ID, &val, NULL);
-	if (ret)
-		return ret;
-
-	if (val != IMX355_CHIP_ID) {
-		dev_err(imx355->dev, "chip id mismatch: %x!=%llx",
-			IMX355_CHIP_ID, val);
-		return -EIO;
-	}
-	return 0;
-}
-
 static const struct v4l2_subdev_core_ops imx355_subdev_core_ops = {
 	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
 	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
@@ -981,6 +1122,41 @@ static const struct v4l2_subdev_internal_ops imx355_internal_ops = {
 	.init_state = imx355_entity_init_state,
 };
 
+static int imx355_identify_module(struct imx355 *imx355)
+{
+	unsigned int attempt;
+	int ret = -EIO;
+	u64 val = 0;
+
+	/*
+	 * This board's two camera sensors share their AVDD/DVDD rails, and a failing neighbour's
+	 * probe releases them while this one is mid-identification - the phone shows exactly that
+	 * ("Error reading reg 0x0016: -6" right after the other sensor's -5). Three attempts 3-5 ms
+	 * apart were measured to sit entirely inside the neighbour's failure window, so the window
+	 * is spanned instead: five attempts, 20 ms apart, about 100 ms in total.
+	 */
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = cci_read(imx355->regmap, IMX355_REG_CHIP_ID, &val, NULL);
+		if (!ret)
+			break;
+
+		dev_dbg(imx355->dev, "chip id read failed (%d), attempt %u\n", ret,
+			attempt + 1);
+		usleep_range(20000, 22000);
+	}
+
+	if (ret)
+		return ret;
+
+	if (val != IMX355_CHIP_ID) {
+		dev_err(imx355->dev, "chip id mismatch: %x!=%llx\n",
+			IMX355_CHIP_ID, val);
+		return -EIO;
+	}
+
+	return 0;
+}
+
 static int imx355_power_off(struct device *dev)
 {
 	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
@@ -995,6 +1171,16 @@ static int imx355_power_off(struct device *dev)
 	return 0;
 }
 
+static int imx355_enable_rail(struct regulator *r)
+{
+	int ret = regulator_enable(r);
+
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+	return 0;
+}
+
 static int imx355_power_on(struct device *dev)
 {
 	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
@@ -1006,12 +1192,16 @@ static int imx355_power_on(struct device *dev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable clocks");
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx355_supplies),
-				    imx355->supplies);
-	if (ret) {
-		dev_err_probe(dev, ret, "failed to enable regulators");
-		goto error_disable_clocks;
-	}
+	/* Vendor order: AVDD, DOVDD, DVDD (supplies 0, 2, 1 of this driver's bulk list). */
+	ret = imx355_enable_rail(imx355->supplies[0].consumer);
+	if (ret)
+		goto err_clk;
+	ret = imx355_enable_rail(imx355->supplies[2].consumer);
+	if (ret)
+		goto err_avdd;
+	ret = imx355_enable_rail(imx355->supplies[1].consumer);
+	if (ret)
+		goto err_dovdd;
 
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(imx355->reset_gpio, 0);
@@ -1019,7 +1209,11 @@ static int imx355_power_on(struct device *dev)
 
 	return 0;
 
-error_disable_clocks:
+err_dovdd:
+	regulator_disable(imx355->supplies[2].consumer);
+err_avdd:
+	regulator_disable(imx355->supplies[0].consumer);
+err_clk:
 	clk_disable_unprepare(imx355->clk);
 	return ret;
 }

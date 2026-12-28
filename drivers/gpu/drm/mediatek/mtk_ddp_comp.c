@@ -7,6 +7,8 @@
  */
 
 #include <linux/clk.h>
+#include <linux/component.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -635,12 +637,137 @@ static void mtk_ddp_comp_clk_put(void *_clk)
 	clk_put(clk);
 }
 
+/*
+ * A DMA block reaches memory through its SMI larb. Where an IOMMU binds that
+ * larb, the IOMMU links it and keeps it resumed; without one nothing does, so
+ * the larb would stay runtime-suspended (clocks off, and after a display domain
+ * power cycle its ports back to translated) while the block runs. Link the two
+ * here so the larb follows the block. Boards that name no larb are unaffected.
+ */
+static int mtk_ddp_comp_link_larb(struct device_node *node, struct device *dev)
+{
+	struct platform_device *larb_pdev;
+	struct device_node *larb_node;
+	struct device_link *link;
+
+	larb_node = of_parse_phandle(node, "mediatek,larb", 0);
+	if (!larb_node)
+		return 0;
+
+	larb_pdev = of_find_device_by_node(larb_node);
+	of_node_put(larb_node);
+	if (!larb_pdev)
+		return -EPROBE_DEFER;
+	if (!platform_get_drvdata(larb_pdev)) {
+		put_device(&larb_pdev->dev);
+		return -EPROBE_DEFER;
+	}
+
+	link = device_link_add(dev, &larb_pdev->dev,
+			       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+	put_device(&larb_pdev->dev);
+	if (!link) {
+		dev_err(dev, "Unable to link SMI larb\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/*
+ * Both MT6785 filters are consumers of the MM power domain. Let the
+ * component framework bind them before the CRTC uses their resources.
+ * Parent-only setup leaves their supplier waiting for sync_state.
+ */
+static const struct of_device_id mtk_disp_filter_of_match[] = {
+	{ .compatible = "mediatek,mt6785-disp-dither" },
+	{ .compatible = "mediatek,mt6785-disp-postmask" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mtk_disp_filter_of_match);
+
+bool mtk_disp_filter_is_component(struct device_node *node)
+{
+	return of_match_node(mtk_disp_filter_of_match, node);
+}
+
+static int mtk_ddp_comp_init_resources(struct device *dev,
+				       struct platform_device *comp_pdev)
+{
+	struct device_node *node = comp_pdev->dev.of_node;
+	struct mtk_ddp_comp_dev *priv;
+	int ret;
+
+	priv = devm_kzalloc_obj(dev, *priv);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->regs = devm_of_iomap(dev, node, 0, NULL);
+	if (IS_ERR(priv->regs))
+		return PTR_ERR(priv->regs);
+
+	priv->clk = of_clk_get(node, 0);
+	if (IS_ERR(priv->clk))
+		return PTR_ERR(priv->clk);
+
+	ret = devm_add_action_or_reset(dev, mtk_ddp_comp_clk_put, priv->clk);
+	if (ret)
+		return ret;
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	ret = cmdq_dev_get_client_reg(&comp_pdev->dev, &priv->cmdq_reg, 0);
+	/* Keep the optional CMDQ setup for parent-owned blocks. */
+	if (ret && dev == &comp_pdev->dev)
+		return ret;
+	if (ret)
+		dev_dbg(&comp_pdev->dev, "get mediatek,gce-client-reg fail!\n");
+#endif
+
+	platform_set_drvdata(comp_pdev, priv);
+
+	return 0;
+}
+
+static int mtk_disp_filter_bind(struct device *dev, struct device *master, void *data)
+{
+	return mtk_ddp_comp_init_resources(dev, to_platform_device(dev));
+}
+
+static void mtk_disp_filter_unbind(struct device *dev, struct device *master, void *data)
+{
+	/* The component framework releases the bind group's resources. */
+	dev_set_drvdata(dev, NULL);
+}
+
+static const struct component_ops mtk_disp_filter_ops = {
+	.bind = mtk_disp_filter_bind,
+	.unbind = mtk_disp_filter_unbind,
+};
+
+static int mtk_disp_filter_probe(struct platform_device *pdev)
+{
+	return component_add(&pdev->dev, &mtk_disp_filter_ops);
+}
+
+static void mtk_disp_filter_remove(struct platform_device *pdev)
+{
+	component_del(&pdev->dev, &mtk_disp_filter_ops);
+}
+
+struct platform_driver mtk_disp_filter_driver = {
+	.probe = mtk_disp_filter_probe,
+	.remove = mtk_disp_filter_remove,
+	.driver = {
+		.name = "mediatek-disp-filter",
+		.of_match_table = mtk_disp_filter_of_match,
+	},
+};
+
 int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_ddp_comp *comp,
 		      unsigned int comp_id)
 {
 	struct platform_device *comp_pdev;
 	enum mtk_ddp_comp_type type;
-	struct mtk_ddp_comp_dev *priv;
 	int ret;
 
 	if (comp_id >= DDP_COMPONENT_DRM_ID_MAX)
@@ -667,6 +794,10 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	if (ret)
 		return ret;
 
+	ret = mtk_ddp_comp_link_larb(node, comp->dev);
+	if (ret)
+		return ret;
+
 	if (type == MTK_DISP_AAL ||
 	    type == MTK_DISP_BLS ||
 	    type == MTK_DISP_CCORR ||
@@ -679,32 +810,9 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	    type == MTK_DISP_RDMA ||
 	    type == MTK_DPI ||
 	    type == MTK_DP_INTF ||
-	    type == MTK_DSI)
+	    type == MTK_DSI ||
+	    mtk_disp_filter_is_component(node))
 		return 0;
 
-	priv = devm_kzalloc_obj(dev, *priv);
-	if (!priv)
-		return -ENOMEM;
-
-	priv->regs = devm_of_iomap(dev, node, 0, NULL);
-	if (IS_ERR(priv->regs))
-		return PTR_ERR(priv->regs);
-
-	priv->clk = of_clk_get(node, 0);
-	if (IS_ERR(priv->clk))
-		return PTR_ERR(priv->clk);
-
-	ret = devm_add_action_or_reset(dev, mtk_ddp_comp_clk_put, priv->clk);
-	if (ret)
-		return ret;
-
-#if IS_REACHABLE(CONFIG_MTK_CMDQ)
-	ret = cmdq_dev_get_client_reg(comp->dev, &priv->cmdq_reg, 0);
-	if (ret)
-		dev_dbg(comp->dev, "get mediatek,gce-client-reg fail!\n");
-#endif
-
-	platform_set_drvdata(comp_pdev, priv);
-
-	return 0;
+	return mtk_ddp_comp_init_resources(dev, comp_pdev);
 }

@@ -19,6 +19,7 @@ properties:
           - enum:
               - allwinner,sun50i-h616-mali
               - amlogic,meson-g12a-mali
+              - mediatek,mt6785-mali
               - mediatek,mt8183-mali
               - mediatek,mt8183b-mali
               - mediatek,mt8186-mali
@@ -204,9 +205,38 @@ allOf:
         - sram-supply
         - power-domains
         - power-domain-names
-    else:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - mediatek,mt6785-mali
+                - mediatek,mt8183-mali
+    then:
       properties:
         sram-supply: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6785-mali
+    then:
+      properties:
+        power-domains:
+          minItems: 4
+          maxItems: 4
+        power-domain-names:
+          items:
+            - const: core0
+            - const: core1
+            - const: core2
+            - const: core3
+      dependencies:
+        sram-supply: [mali-supply, operating-points-v2]
+      required:
+        - power-domains
+        - power-domain-names
   - if:
       properties:
         compatible:

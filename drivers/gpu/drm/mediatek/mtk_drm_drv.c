@@ -111,6 +111,28 @@ static const unsigned int mt2712_mtk_ddp_third[] = {
 	DDP_COMPONENT_PWM2,
 };
 
+/*
+ * MT6785 main display path. Same component family as MT8183; the loader's own
+ * path on the POCO M5s (poco-m5s/evidence/try-force1/pl_lk.txt line 311) is
+ * ovl0_2l -> rsz0 -> ovl0 -> rdma0 -> color0 -> ccorr0 -> aal0 -> gamma0 ->
+ * postmask -> dither0 -> dsi0 with every colour block bypassed and postmask
+ * disabled (line 313), so the pass-through scaler rsz0 and postmask0 are left
+ * out here. mtk_drm_of_ddp_path_build_one() replaces this with the path it
+ * walks from the device tree, in this order; the array exists so that this
+ * SoC gets a CRTC_MAIN at all, which it never had.
+ */
+static const unsigned int mt6785_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL0,		/* 14008000 */
+	DDP_COMPONENT_OVL_2L0,		/* 14009000 */
+	DDP_COMPONENT_RDMA0,		/* 1400b000 */
+	DDP_COMPONENT_COLOR0,		/* 1400e000 */
+	DDP_COMPONENT_CCORR,		/* 1400f000 */
+	DDP_COMPONENT_AAL0,		/* 14010000 */
+	DDP_COMPONENT_GAMMA,		/* 14011000 */
+	DDP_COMPONENT_DITHER0,		/* 14012000 */
+	DDP_COMPONENT_DSI0,		/* 14014000 */
+};
+
 static unsigned int mt8167_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_COLOR0,
@@ -259,6 +281,13 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt6785_mmsys_driver_data = {
+	.main_path = mt6785_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6785_mtk_ddp_main),
+	.stop_dsi_first = true,
+	.mmsys_dev_num = 1,
+};
+
 static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
 	.main_path = mt8167_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8167_mtk_ddp_main),
@@ -338,6 +367,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt7623_mmsys_driver_data},
 	{ .compatible = "mediatek,mt2712-mmsys",
 	  .data = &mt2712_mmsys_driver_data},
+	{ .compatible = "mediatek,mt6785-mmsys",
+	  .data = &mt6785_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8167-mmsys",
 	  .data = &mt8167_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8173-mmsys",
@@ -553,6 +584,11 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	}
 
 	/* IGT will check if the cursor size is configured */
+	/*
+	 * GEM buffers are write-combined (dma_alloc_wc): reading them back with
+	 * the CPU is slow, CPU renderers should draw into a shadow buffer.
+	 */
+	drm->mode_config.prefer_shadow = true;
 	drm->mode_config.cursor_width = 512;
 	drm->mode_config.cursor_height = 512;
 
@@ -742,6 +778,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt2701-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt2712-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6785-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8167-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
@@ -1160,11 +1198,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 
 		private->comp_node[comp_id] = of_node_get(node);
 
-		/*
-		 * Currently only the AAL, CCORR, COLOR, GAMMA, MERGE, OVL, RDMA, DSI, and DPI
-		 * blocks have separate component platform drivers and initialize their own
-		 * DDP component structure. The others are initialized here.
-		 */
+		/* Wait for blocks with separate component drivers. */
 		if (comp_type == MTK_DISP_AAL ||
 		    comp_type == MTK_DISP_CCORR ||
 		    comp_type == MTK_DISP_COLOR ||
@@ -1176,7 +1210,8 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		    comp_type == MTK_DISP_RDMA ||
 		    comp_type == MTK_DP_INTF ||
 		    comp_type == MTK_DPI ||
-		    comp_type == MTK_DSI) {
+		    comp_type == MTK_DSI ||
+		    mtk_disp_filter_is_component(node)) {
 			dev_info(dev, "Adding component match for %pOF\n",
 				 node);
 			drm_of_component_match_add(dev, &match, component_compare_of,
@@ -1284,6 +1319,7 @@ static struct platform_driver * const mtk_drm_drivers[] = {
 	&mtk_disp_aal_driver,
 	&mtk_disp_ccorr_driver,
 	&mtk_disp_color_driver,
+	&mtk_disp_filter_driver,
 	&mtk_disp_gamma_driver,
 	&mtk_disp_merge_driver,
 	&mtk_disp_ovl_adaptor_driver,

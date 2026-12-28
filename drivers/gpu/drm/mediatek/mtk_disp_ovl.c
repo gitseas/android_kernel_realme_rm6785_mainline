@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 
 #include "mtk_crtc.h"
@@ -591,7 +592,7 @@ void mtk_ovl_bgclr_in_off(struct device *dev)
 static int mtk_disp_ovl_bind(struct device *dev, struct device *master,
 			     void *data)
 {
-	return 0;
+	return device_reset_optional(dev);
 }
 
 static void mtk_disp_ovl_unbind(struct device *dev, struct device *master,
@@ -637,12 +638,44 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
 
+	/*
+	 * A bootloader that keeps the display running hands the OVL over with its
+	 * interrupts enabled: the MT6785 loader leaves INTEN 0x1e and INTSTA
+	 * 0x4003. Requesting the line then takes interrupts before the CRTC has
+	 * registered its vblank callback; the handler answers IRQ_NONE, and once
+	 * 100000 of those pile up the core disables the line for good ("irq 279:
+	 * nobody cared ... Disabling IRQ #279"), so every later vblank wait times
+	 * out. Seen on 20.11 in two of ~70 loader boots of the Poco M5s, IRQ count
+	 * exactly 100000 (poco-m5s/evidence/comb64-boot-a/). Mask and acknowledge
+	 * what the loader left, as the vendor's ovl_stop() does, before taking
+	 * the line; mtk_ovl_enable_vblank() enables the frame-done interrupt once
+	 * there is someone to tell. The OVL keeps scanning out the loader's
+	 * picture, only its interrupts stop.
+	 */
+	pm_runtime_enable(dev);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		pm_runtime_disable(dev);
+		return dev_err_probe(dev, ret, "failed to resume ovl power domain\n");
+	}
+	ret = clk_prepare_enable(priv->clk);
+	if (ret) {
+		pm_runtime_put_sync(dev);
+		pm_runtime_disable(dev);
+		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+	}
+	writel(0, priv->regs + DISP_REG_OVL_INTEN);
+	writel(0, priv->regs + DISP_REG_OVL_INTSTA);
+	clk_disable_unprepare(priv->clk);
+	pm_runtime_put_sync(dev);
+
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
-	if (ret < 0)
+	if (ret < 0) {
+		pm_runtime_disable(dev);
 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
-
-	pm_runtime_enable(dev);
+	}
 
 	ret = component_add(dev, &mtk_disp_ovl_component_ops);
 	if (ret) {
@@ -723,6 +756,51 @@ static const struct mtk_disp_ovl_data mt8192_ovl_driver_data = {
 	.num_formats = ARRAY_SIZE(mt8173_formats),
 };
 
+/*
+ * MT6785 keeps the MT8192 register layout but, like MT8195, has the per-layer
+ * bit depth field in OVL_CLRFMT_EXT (0x2d0), and the vendor writes it on every
+ * layer configuration:
+ *
+ *   drivers/misc/mediatek/video/mt6785/dispsys/ddp_ovl.c:647-661
+ *       value = 0 for every 8-bit RGB format, 1 for RGBA1010102, 3 for FP16
+ *       fld   = FLD_Ln_CLRFMT_NB(cfg->phy_layer)
+ *       write the field to DISP_REG_OVL_CLRFMT_EXT
+ *
+ * with FLD_Ln_CLRFMT_NB(n) = REG_FLD_MSB_LSB(n*4+1, n*4) in ddp_reg_ovl.h:403.
+ * Without it the field keeps whatever the previous owner left, so an 8-bit
+ * layer can be read as 10-bit - the pipeline then carries more bits per pixel
+ * than RDMA and the DSI expect.
+ */
+static const struct mtk_disp_ovl_data mt6785_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 10,
+	.layer_nr = 4,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	/*
+	 * No premultiplied blend mode on purpose. With DRM_MODE_BLEND_PREMULTI
+	 * advertised, DRM's default for a plane, mtk_ovl_fmt_convert() returns
+	 * OVL_CON_CLRFMT_PARGB8888 for an XRGB8888 buffer, i.e. CFMT 3 with
+	 * CLRFMT_MAN - and the vendor encoding of the OVL layer format says
+	 * (ddp_info.h:93-100): format 3 counts as the ARGB8888 pair, format 2 as
+	 * the RGBA8888 pair, with byteswap telling 1 from 0 inside each pair. Our
+	 * buffer is B,G,R,A in memory, which is UFMT_BGRA8888 = format 2,
+	 * byteswap 0 - exactly what the loader programs for its own layers
+	 * (pl_lk.txt: "fmt = eBGRA8888"). Reading it as format 3/ABGR swaps red
+	 * and blue. Trial 7 read L0_CON = 0x008030ff: CFMT 3, MAN 1, no swap.
+	 *
+	 * Without PREMULTI, blend_mode falls back to DRM_MODE_BLEND_COVERAGE and
+	 * fmt_convert() returns OVL_CON_CLRFMT_ARGB8888 = CFMT 2, byteswap 0, the
+	 * loader's value. CONST_BLEND is still set for the alpha-less buffer, so
+	 * the plane keeps ignoring its X byte.
+	 */
+	.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.formats = mt8173_formats,
+	.num_formats = ARRAY_SIZE(mt8173_formats),
+	.supports_clrfmt_ext = true,
+};
+
 static const struct mtk_disp_ovl_data mt8192_ovl_2l_driver_data = {
 	.addr = DISP_REG_OVL_ADDR_MT8173,
 	.gmc_bits = 10,
@@ -754,6 +832,8 @@ static const struct mtk_disp_ovl_data mt8195_ovl_driver_data = {
 static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt2701-disp-ovl",
 	  .data = &mt2701_ovl_driver_data},
+	{ .compatible = "mediatek,mt6785-disp-ovl",
+	  .data = &mt6785_ovl_driver_data},
 	{ .compatible = "mediatek,mt8167-disp-ovl",
 	  .data = &mt8167_ovl_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-ovl",

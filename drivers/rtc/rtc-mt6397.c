@@ -60,6 +60,30 @@ static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
 	return IRQ_NONE;
 }
 
+/* year-base:begin */
+/*
+ * The PMIC year register counts from 1968, as in the vendor (Android 4.19) driver: Android reads 1968 + reg.
+ * Storing the Linux year (base 1900) made Android read 2094 and hang at the boot logo. Linux itself cannot
+ * set a year before 1970, so the usable range is reg 2..127 (1970..2095).
+ */
+/*
+ * Hardware year register is 7 bits (0..127) relative to a platform base year.
+ * Upstream MT6397/MT6358 boards default to 1900 (year_base = 0); MediaTek Android
+ * bootloaders (e.g. rosemary LK) set start-year = <1968> in DT (year_base = 68).
+ */
+static inline int mtk_rtc_year_to_tm(const struct mt6397_rtc *rtc, u16 reg)
+{
+	return (reg & RTC_AL_YEA_MASK) + (int)rtc->year_base;
+}
+
+static inline int mtk_rtc_year_from_tm(const struct mt6397_rtc *rtc, int tm_year)
+{
+	int reg = tm_year - (int)rtc->year_base;
+
+	return reg < 0 || reg > RTC_AL_YEA_MASK ? -ERANGE : reg;
+}
+/* year-base:end */
+
 static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 			       struct rtc_time *tm, int *sec)
 {
@@ -78,7 +102,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 	tm->tm_mday = data[RTC_OFFSET_DOM];
 	tm->tm_wday = data[RTC_OFFSET_DOW];
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_TC_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR];
+	tm->tm_year = mtk_rtc_year_to_tm(rtc, data[RTC_OFFSET_YEAR]);
 
 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
 exit:
@@ -108,8 +132,12 @@ exit:
 static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 {
 	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
-	int ret;
+	int ret, year;
 	u16 data[RTC_OFFSET_COUNT];
+
+	year = mtk_rtc_year_from_tm(rtc, tm->tm_year);
+	if (year < 0)
+		return year;
 
 	tm->tm_mon++;
 	tm->tm_wday++;
@@ -120,7 +148,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	data[RTC_OFFSET_DOM] = tm->tm_mday;
 	data[RTC_OFFSET_DOW] = tm->tm_wday;
 	data[RTC_OFFSET_MTH] = tm->tm_mon;
-	data[RTC_OFFSET_YEAR] = tm->tm_year;
+	data[RTC_OFFSET_YEAR] = year;
 
 	mutex_lock(&rtc->lock);
 	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
@@ -166,7 +194,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_hour = data[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
 	tm->tm_mday = data[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
-	tm->tm_year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
+	tm->tm_year = mtk_rtc_year_to_tm(rtc, data[RTC_OFFSET_YEAR]);
 
 	tm->tm_mon--;
 
@@ -180,8 +208,12 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 {
 	struct rtc_time *tm = &alm->time;
 	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
-	int ret;
+	int ret, year;
 	u16 data[RTC_OFFSET_COUNT];
+
+	year = mtk_rtc_year_from_tm(rtc, tm->tm_year);
+	if (year < 0)
+		return year;
 
 	tm->tm_mon++;
 
@@ -202,7 +234,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~(RTC_AL_MTH_MASK)) |
 				(tm->tm_mon & RTC_AL_MTH_MASK));
 	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~(RTC_AL_YEA_MASK)) |
-				(tm->tm_year & RTC_AL_YEA_MASK));
+				(year & RTC_AL_YEA_MASK));
 
 	if (alm->enabled) {
 		ret = regmap_bulk_write(rtc->regmap,
@@ -244,6 +276,33 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_alarm = mtk_rtc_read_alarm,
 	.set_alarm  = mtk_rtc_set_alarm,
 };
+
+/*
+ * The boot loader reads its boot mode from spare bits of RTC_PDN1 (MediaTek's
+ * rtc_mark_fast() sets bit 13 for fastboot). Bits 4-5 of the same register
+ * request a factory data reset in recovery, so only the bits in this mask may
+ * ever be written from a "mode-*" value.
+ */
+#define MTK_RTC_REBOOT_MODE_MASK	RTC_PDN1_FAST_BOOT
+
+static int mtk_rtc_reboot_mode_write(struct reboot_mode_driver *reboot,
+				     unsigned int magic)
+{
+	struct mt6397_rtc *rtc = container_of(reboot, struct mt6397_rtc, reboot);
+	int ret;
+
+	if (magic & ~MTK_RTC_REBOOT_MODE_MASK)
+		return -EINVAL;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+				 MTK_RTC_REBOOT_MODE_MASK, magic);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
 
 /*
  * The spare byte of each of these registers, in the order a board addresses
@@ -343,6 +402,15 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	rtc->addr_base = res->start;
 
 	rtc->data = of_device_get_match_data(&pdev->dev);
+	{
+		u32 start_year = 1900;
+
+		of_property_read_u32(pdev->dev.of_node, "start-year", &start_year);
+		if (start_year < 1900)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "invalid start-year %u\n", start_year);
+		rtc->year_base = start_year - 1900;
+	}
 
 	rtc->irq = platform_get_irq(pdev, 0);
 	if (rtc->irq < 0)
@@ -370,11 +438,19 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 
 	device_init_wakeup(&pdev->dev, true);
 
+	if (IS_REACHABLE(CONFIG_REBOOT_MODE)) {
+		rtc->reboot.dev = &pdev->dev;
+		rtc->reboot.write = mtk_rtc_reboot_mode_write;
+		ret = devm_reboot_mode_register(&pdev->dev, &rtc->reboot);
+		if (ret)
+			dev_warn(&pdev->dev, "reboot modes not registered: %d\n", ret);
+	}
+
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
-	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
-	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
-	rtc->rtc_dev->set_start_time = true;
+	rtc->rtc_dev->range_min = mktime64(max_t(u32, 1970, 1900 + rtc->year_base),
+					   1, 1, 0, 0, 0);
+	rtc->rtc_dev->range_max = mktime64(1900 + rtc->year_base + RTC_AL_YEA_MASK,
+					   12, 31, 23, 59, 59);
 
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret)

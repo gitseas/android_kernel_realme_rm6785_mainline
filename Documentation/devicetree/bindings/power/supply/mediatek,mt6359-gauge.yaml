@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/mediatek,mt6359-gauge.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6359 PMIC fuel gauge
+
+maintainers:
+  - The poco-m5s port <307643502+mkukuruza@users.noreply.github.com>
+
+description: |
+  The MT6359 PMIC's coulomb-counting fuel gauge. It reports the coulomb counter,
+  current, battery voltage, battery temperature through the NTC on the PMIC's
+  AUXADC BAT_TEMP channel, and a capacity derived from a battery profile.
+  The counter is referenced to a bootloader estimate or a rested battery.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6359-gauge
+
+  monitored-battery: true
+
+  power-supplies:
+    description: The charger whose input and charge behaviour qualify battery rest.
+    maxItems: 1
+
+  io-channels:
+    description: |
+      The battery voltage channel ("vbat", in mV, as the generic adc-battery reads
+      it on this board) and, optionally, the battery NTC ("ntc", the MT6359
+      AUXADC's BAT_TEMP channel, a 12-bit code against a 4500 mV full scale).
+    minItems: 1
+    maxItems: 2
+
+  io-channel-names:
+    minItems: 1
+    items:
+      - const: vbat
+      - const: ntc
+
+  mediatek,r-fg-value:
+    description: |
+      The sense resistor in the units of the MediaTek battery profile.
+      Current calibration also includes the charge tuning factor.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  mediatek,car-tune-value:
+    description: |
+      The vendor's current calibration factor, 100 for a correctly calibrated
+      gauge (CAR_TUNE_VALUE in the vendor battery profile).
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  vdd-supply:
+    description: The NTC divider's pull-up; the battery temperature is read through
+      the PMIC's AUXADC BAT_TEMP channel and divided down against this rail.
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    pmic {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        gauge {
+            compatible = "mediatek,mt6359-gauge";
+            monitored-battery = <&battery>;
+            power-supplies = <&charger>;
+            io-channels = <&adc 4>, <&pmic_adc 1>;
+            io-channel-names = "vbat", "ntc";
+            mediatek,r-fg-value = <5>;
+            mediatek,car-tune-value = <100>;
+        };
+    };

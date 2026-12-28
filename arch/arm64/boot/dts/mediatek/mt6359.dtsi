@@ -8,15 +8,33 @@
 		compatible = "mediatek,mt6359";
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		#sound-dai-cells = <1>;
 
 		pmic_adc: adc {
 			compatible = "mediatek,mt6359-auxadc";
 			#io-channel-cells = <1>;
 		};
 
+		/*
+		 * The PMIC's 26 MHz clock buffer outputs: SOC, WCN, NFC, CEL and EXT.
+		 * Only the NFC one is writable (through the DCXO CW00 set/clear pair,
+		 * the way the vendor's mtk_clkbuf_hw.c does it); the other four are
+		 * read-only so the modem, Wi-Fi/BT and UFS keep whatever the loader gave
+		 * them. See drivers/clk/mediatek/clk-mt6359-clkbuf.c.
+		 */
+		clkbuf: clock-buffer {
+			compatible = "mediatek,mt6359-clkbuf";
+			#clock-cells = <1>;
+			clock-frequency = <26000000>;
+		};
+
+		gauge {
+			compatible = "mediatek,mt6359-gauge";
+			status = "disabled";
+		};
+
 		mt6359codec: audio-codec {
 			compatible = "mediatek,mt6359-codec";
+			#sound-dai-cells = <0>;
 		};
 
 		regulators {

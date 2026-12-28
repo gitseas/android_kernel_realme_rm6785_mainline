@@ -33,6 +33,10 @@ properties:
       - const: mediatek,mt8192-i2c
       - items:
           - enum:
+              - mediatek,mt6785-i2c
+          - const: mediatek,mt8186-i2c
+      - items:
+          - enum:
               - mediatek,mt7629-i2c
               - mediatek,mt8516-i2c
           - const: mediatek,mt2712-i2c
@@ -99,6 +103,13 @@ properties:
   mediatek,have-pmic:
     description: Platform controls I2C from PMIC side
     type: boolean
+
+  mediatek,channel-offset:
+    description:
+      Offset of the application processor's channel inside a multi-channel
+      controller, which another bus master (the camera control unit) shares.
+      The registers at the start of the block are channel 0.
+    $ref: /schemas/types.yaml#/definitions/uint32
 
   mediatek,use-push-pull:
     description: Use push-pull mode I/O config

@@ -69,6 +69,7 @@ struct mtk_crtc {
 	/* lock for display hardware access */
 	struct mutex			hw_lock;
 	bool				config_updating;
+	bool				boot_quiesced;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
 
@@ -392,6 +393,25 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	/*
+	 * Quiesce any active bootloader display pipeline in strict order
+	 * (MUTEX -> OVL -> RDMA -> ... before DSI) once before DRM connects and
+	 * reprograms the path, preventing torn scanout or wedged OVL engines
+	 * on cold-boot handover. DDP has no active DSI power request yet.
+	 */
+	if (!mtk_crtc->boot_quiesced) {
+		mtk_mutex_disable(mtk_crtc->mutex);
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+			unsigned int id = mtk_crtc->ddp_comp[i]->id;
+
+			if (id == DDP_COMPONENT_DSI0 || id == DDP_COMPONENT_DSI1 ||
+			    id == DDP_COMPONENT_DSI2 || id == DDP_COMPONENT_DSI3)
+				continue;
+			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		}
+		mtk_crtc->boot_quiesced = true;
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
@@ -446,10 +466,22 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_device *drm = mtk_crtc->base.dev;
 	struct drm_crtc *crtc = &mtk_crtc->base;
+	unsigned int count = mtk_crtc->ddp_comp_nr;
 	unsigned long flags;
-	int i;
+	unsigned int i;
 
-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+	/*
+	 * The CRTC has finished its last vblank. On MT6785 the DSI engine
+	 * still needs pixel input while it completes the current frame.
+	 * Stop it before the upstream blocks can starve its FIFO.
+	 */
+	if (mtk_crtc->mmsys_priv->data->stop_dsi_first && count &&
+	    mtk_crtc->ddp_comp[count - 1]->id == DDP_COMPONENT_DSI0) {
+		count--;
+		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[count]);
+	}
+
+	for (i = 0; i < count; i++) {
 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
 		if (i == 1)
 			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);

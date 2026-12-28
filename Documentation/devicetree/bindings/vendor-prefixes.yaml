@@ -995,6 +995,8 @@ patternProperties:
     description: Linux-specific binding
   "^linx,.*":
     description: Linx Technologies
+  "^lionsemi,.*":
+    description: Lion Semiconductor Inc.
   "^liontron,.*":
     description: Shenzhen Liontron Technology Co., Ltd
   "^liteon,.*":
@@ -1103,6 +1105,8 @@ patternProperties:
     description: MicroSys Electronics GmbH
   "^microtips,.*":
     description: Microtips Technology USA
+  "^microtrust,.*":
+    description: Microtrust Incorporated
   "^mikroe,.*":
     description: MikroElektronika d.o.o.
   "^mikrotik,.*":

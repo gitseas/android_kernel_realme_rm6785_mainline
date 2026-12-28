@@ -511,44 +511,47 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	struct mtu3_request *mreq;
 	struct usb_request *req;
 	void __iomem *mbase = mtu->mac_base;
+	unsigned int len;
 	u32 maxp;
 	u32 csr;
-	u16 count = 0;
+	u16 count;
 
 	dev_dbg(mtu->dev, "%s\n", __func__);
 
-	csr = mtu3_readl(mbase, U3D_EP0CSR) & EP0_W1C_BITS;
+	/*
+	 * The gadget driver may queue the request of the data stage after its
+	 * setup() callback returned, e.g. FunctionFS from user space. Until
+	 * then RXPKTRDY stays set: the packet remains in the FIFO, and further
+	 * data and the status stage are NAKed. ep0_queue() reads it.
+	 */
 	mreq = next_ep0_request(mtu);
+	if (!mreq) {
+		dev_dbg(mtu->dev, "%s: no request yet\n", __func__);
+		return;
+	}
+
 	req = &mreq->request;
+	csr = mtu3_readl(mbase, U3D_EP0CSR) & EP0_W1C_BITS;
+	len = req->length - req->actual;
 
-	/* read packet and ack; or stall because of gadget driver bug */
-	if (req) {
-		void *buf = req->buf + req->actual;
-		unsigned int len = req->length - req->actual;
+	/* read the buffer */
+	count = mtu3_readl(mbase, U3D_RXCOUNT0);
+	if (count > len) {
+		req->status = -EOVERFLOW;
+		count = len;
+	}
+	ep0_read_fifo(mtu->ep0, req->buf + req->actual, count);
+	req->actual += count;
+	csr |= EP0_RXPKTRDY;
 
-		/* read the buffer */
-		count = mtu3_readl(mbase, U3D_RXCOUNT0);
-		if (count > len) {
-			req->status = -EOVERFLOW;
-			count = len;
-		}
-		ep0_read_fifo(mtu->ep0, buf, count);
-		req->actual += count;
-		csr |= EP0_RXPKTRDY;
+	maxp = mtu->g.ep0->maxpacket;
+	if (count < maxp || req->actual == req->length) {
+		mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+		dev_dbg(mtu->dev, "ep0 state: %s\n", decode_ep0_state(mtu));
 
-		maxp = mtu->g.ep0->maxpacket;
-		if (count < maxp || req->actual == req->length) {
-			mtu->ep0_state = MU3D_EP0_STATE_SETUP;
-			dev_dbg(mtu->dev, "ep0 state: %s\n",
-				decode_ep0_state(mtu));
-
-			csr |= EP0_DATAEND;
-		} else {
-			req = NULL;
-		}
+		csr |= EP0_DATAEND;
 	} else {
-		csr |= EP0_RXPKTRDY | EP0_SENDSTALL;
-		dev_dbg(mtu->dev, "%s: SENDSTALL\n", __func__);
+		req = NULL;
 	}
 
 	mtu3_writel(mbase, U3D_EP0CSR, csr);
@@ -556,7 +559,6 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	/* give back the request if have received all data */
 	if (req)
 		ep0_req_giveback(mtu, req);
-
 }
 
 /* transmitting to the host (IN) */
@@ -617,6 +619,7 @@ static void ep0_read_setup(struct mtu3 *mtu, struct usb_ctrlrequest *setup)
 		 le16_to_cpu(setup->wLength));
 
 	/* clean up any leftover transfers */
+	mtu->ep0_status_req = NULL;
 	mreq = next_ep0_request(mtu);
 	if (mreq)
 		ep0_req_giveback(mtu, &mreq->request);
@@ -817,7 +820,14 @@ static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 
 		mtu->delayed_status = false;
 		ep0_do_status_stage(mtu);
-		/* needn't giveback the request for handling delay STATUS */
+		/*
+		 * The controller completes the status stage without an
+		 * interrupt. The request must not be given back from within
+		 * usb_ep_queue(), so a work item does it.
+		 */
+		list_add_tail(&mreq->list, &mep->req_list);
+		mtu->ep0_status_req = mreq;
+		schedule_work(&mtu->ep0_status_work);
 		return 0;
 	}
 
@@ -829,6 +839,10 @@ static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	/* sequence #1, IN ... start writing the data */
 	if (mtu->ep0_state == MU3D_EP0_STATE_TX)
 		ep0_tx_state(mtu);
+	/* OUT ... data that arrived before the request */
+	else if (mtu->ep0_state == MU3D_EP0_STATE_RX &&
+		 (mtu3_readl(mtu->mac_base, U3D_EP0CSR) & EP0_RXPKTRDY))
+		ep0_rx_state(mtu);
 
 	return 0;
 }
@@ -855,10 +869,44 @@ static int mtu3_ep0_queue(struct usb_ep *ep,
 	return ret;
 }
 
+void mtu3_ep0_status_work(struct work_struct *work)
+{
+	struct mtu3 *mtu = container_of(work, struct mtu3, ep0_status_work);
+	struct mtu3_request *mreq;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	mreq = next_ep0_request(mtu);
+	if (mreq && mreq == mtu->ep0_status_req) {
+		mtu->ep0_status_req = NULL;
+		ep0_req_giveback(mtu, &mreq->request);
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+}
+
 static int mtu3_ep0_dequeue(struct usb_ep *ep, struct usb_request *req)
 {
-	/* we just won't support this */
-	return -EINVAL;
+	struct mtu3_ep *mep;
+	struct mtu3 *mtu;
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	if (!ep || !req)
+		return -EINVAL;
+
+	mep = to_mtu3_ep(ep);
+	mtu = mep->mtu;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	/* ep0 holds one request at most; its data moves by PIO */
+	if (next_ep0_request(mtu) == to_mtu3_request(req)) {
+		mtu->ep0_status_req = NULL;
+		mtu3_req_complete(mep, req, -ECONNRESET);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	return ret;
 }
 
 static int mtu3_ep0_halt(struct usb_ep *ep, int value)

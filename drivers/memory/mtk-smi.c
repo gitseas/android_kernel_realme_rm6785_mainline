@@ -157,6 +157,13 @@ struct mtk_smi_larb { /* larb: local arbiter */
 	int				larbid;
 	u32				*mmu;
 	unsigned char			*bank;
+	/*
+	 * No IOMMU bound to this larb: its ports stay in MMU bypass, which is what
+	 * a display pipe handed over by the bootloader, or one fed from CMA, needs.
+	 * mtk_smi_larb_bind() replaces both pointers when an IOMMU does bind.
+	 */
+	u32				no_mmu;
+	unsigned char			no_bank[32];
 };
 
 static int
@@ -280,8 +287,38 @@ static int mtk_smi_larb_config_port_gen2_general(struct device *dev)
 		reg |= BANK_SEL(larb->bank[i]);
 		writel(reg, larb->base + SMI_LARB_NONSEC_CON(i));
 	}
+
+	/*
+	 * With no IOMMU bound there is nothing to translate for, and the ports
+	 * come back with translation on after the domain was power cycled.
+	 */
+	if (larb->mmu == &larb->no_mmu) {
+		for (i = 0; i < 32; i++) {
+			reg = readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(i));
+			if (reg & F_MMU_EN)
+				writel(reg & ~F_MMU_EN,
+				       larb->base + SMI_LARB_NONSEC_CON(i));
+		}
+	}
+
 	return 0;
 }
+
+static const u8 mtk_smi_larb_mt6785_ostd[][SMI_LARB_PORT_NR_MAX] = {
+	[0] = {0x2, 0x2, 0x1, 0x1f, 0x1, 0x1, 0xa, 0xa, 0x28},
+	[1] = {0x2, 0x1, 0x1c, 0x1c, 0xa, 0x1, 0x1, 0xd, 0xd, 0xe, 0x1, 0xe, 0x1,
+	       0x28},
+	[2] = {0x18, 0x1, 0x8, 0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x2, 0x1, 0x1},
+	[3] = {0x1, 0x3, 0x2, 0x1, 0x1, 0x1, 0x1, 0x4, 0x2, 0x1, 0x4, 0x1, 0x1,
+	       0x1, 0x1, 0x4, 0xb, 0x13, 0x14},
+	[4] = {0x1, 0x1, 0x1},
+	[5] = {0xc, 0x1, 0x4, 0x4, 0x1, 0x2, 0x2, 0x6, 0x1, 0x9, 0x2, 0x2, 0x2,
+	       0x1, 0x6, 0x9, 0x1, 0x1, 0x6, 0x4, 0x4, 0x1, 0x1, 0x1, 0x1, 0x2},
+	[6] = {0x1f, 0x14, 0x2, 0x2, 0x2, 0x1, 0x16, 0x8, 0x2, 0x2, 0x2, 0x1, 0xa,
+	       0xa, 0x4, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x1,
+	       0x1, 0x1, 0x1, 0x1, 0x1},
+	[7] = {0x1f, 0x14, 0x1f, 0x1f, 0x14},
+};
 
 static const u8 mtk_smi_larb_mt6893_ostd[][SMI_LARB_PORT_NR_MAX] = {
 	[0] = {0x2, 0x6, 0x2, 0x2, 0x2, 0x28, 0x18, 0x18, 0x1, 0x1, 0x1, 0x8,
@@ -522,6 +559,12 @@ static const struct mtk_smi_larb_gen mtk_smi_larb_mt6779 = {
 		/* DUMMY | IPU0 | IPU1 | CCU | MDLA */
 };
 
+static const struct mtk_smi_larb_gen mtk_smi_larb_mt6785 = {
+	.config_port                = mtk_smi_larb_config_port_gen2_general,
+	.flags_general	            = MTK_SMI_FLAG_THRT_UPDATE | MTK_SMI_FLAG_SW_FLAG,
+	.ostd		            = mtk_smi_larb_mt6785_ostd,
+};
+
 static const struct mtk_smi_larb_gen mtk_smi_larb_mt6893 = {
 	.config_port                = mtk_smi_larb_config_port_gen2_general,
 	.flags_general	            = MTK_SMI_FLAG_THRT_UPDATE | MTK_SMI_FLAG_SW_FLAG,
@@ -580,6 +623,7 @@ static const struct of_device_id mtk_smi_larb_of_ids[] = {
 	{.compatible = "mediatek,mt2701-smi-larb", .data = &mtk_smi_larb_mt2701},
 	{.compatible = "mediatek,mt2712-smi-larb", .data = &mtk_smi_larb_mt2712},
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
+	{.compatible = "mediatek,mt6785-smi-larb", .data = &mtk_smi_larb_mt6785},
 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
 	{.compatible = "mediatek,mt6893-smi-larb", .data = &mtk_smi_larb_mt6893},
 	{.compatible = "mediatek,mt8167-smi-larb", .data = &mtk_smi_larb_mt8167},
@@ -677,6 +721,7 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 {
 	struct mtk_smi_larb *larb;
 	struct device *dev = &pdev->dev;
+	u32 larbid;
 	int ret;
 
 	larb = devm_kzalloc_obj(dev, *larb);
@@ -694,6 +739,12 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 		return ret;
 
 	larb->smi.dev = dev;
+
+	/* an IOMMU that binds this larb replaces these two */
+	larb->mmu = &larb->no_mmu;
+	larb->bank = larb->no_bank;
+	if (!of_property_read_u32(dev->of_node, "mediatek,larb-id", &larbid))
+		larb->larbid = larbid;
 
 	ret = mtk_smi_device_link_common(dev, &larb->smi_common_dev);
 	if (ret < 0)
@@ -800,6 +851,7 @@ static const struct mtk_smi_common_plat mtk_smi_common_mt6779 = {
 	.has_gals = true,
 	.bus_sel  = F_MMU1_LARB(1) | F_MMU1_LARB(2) | F_MMU1_LARB(4) |
 		    F_MMU1_LARB(5) | F_MMU1_LARB(6) | F_MMU1_LARB(7),
+	.init     = mtk_smi_common_mt8195_init,
 };
 
 static const struct mtk_smi_common_plat mtk_smi_common_mt6795 = {

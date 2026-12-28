@@ -63,6 +63,7 @@
 #include <linux/firmware.h>
 #include <linux/fwctl.h>
 #include <linux/fs.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io-pgtable.h>
@@ -84,7 +85,9 @@
 #include <linux/pwm.h>
 #include <linux/random.h>
 #include <linux/refcount.h>
+#include <linux/power_supply.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regulator/driver.h>
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/serdev.h>

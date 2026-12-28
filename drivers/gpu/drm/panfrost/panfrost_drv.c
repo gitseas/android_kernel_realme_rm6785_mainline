@@ -500,7 +500,13 @@ static int panfrost_ioctl_madvise(struct drm_device *dev, void *data,
 		 * visible/shared BOs are likely to never be marked purgeable
 		 * anyway, so let's not bother.
 		 */
+		/*
+		 * An exported BO is visible outside of this FD even if no
+		 * other FD has imported it yet, and the shrinker never purges
+		 * it (drm_gem_shmem_is_purgeable()). Keep it WILLNEED.
+		 */
 		if (!list_is_singular(&bo->mappings.list) ||
+		    bo->base.base.dma_buf ||
 		    WARN_ON_ONCE(first->mmu != priv->mmu)) {
 			ret = -EINVAL;
 			goto out_unlock_mappings;
@@ -916,6 +922,16 @@ static const struct panfrost_compatible amlogic_data = {
 
 static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
 						    "core3", "core4" };
+
+static const struct panfrost_compatible mediatek_mt6785_data = {
+	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
+	.supply_names = default_supplies,
+	.num_pm_domains = 4,
+	.pm_domain_names = mediatek_pm_domains,
+	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF) |
+		       BIT(GPU_PM_MT6785),
+};
+
 /*
  * The old data with two power supplies for MT8183 is here only to
  * keep retro-compatibility with older devicetrees, as DVFS will
@@ -994,6 +1010,7 @@ static const struct of_device_id dt_match[] = {
 	{ .compatible = "arm,mali-t880", .data = &default_data, },
 	{ .compatible = "arm,mali-bifrost", .data = &default_data, },
 	{ .compatible = "arm,mali-valhall-jm", .data = &default_data, },
+	{ .compatible = "mediatek,mt6785-mali", .data = &mediatek_mt6785_data },
 	{ .compatible = "mediatek,mt8183-mali", .data = &mediatek_mt8183_data },
 	{ .compatible = "mediatek,mt8183b-mali", .data = &mediatek_mt8183_b_data },
 	{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },
