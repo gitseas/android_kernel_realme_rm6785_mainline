@@ -13,3 +13,5 @@ source "drivers/media/platform/mediatek/seninf/Kconfig"
 source "drivers/media/platform/mediatek/camsv/Kconfig"
 
 source "drivers/media/platform/mediatek/cam/Kconfig"
+source "drivers/media/platform/mediatek/isp/Kconfig"
+source "drivers/media/platform/mediatek/mdp-linear/Kconfig"

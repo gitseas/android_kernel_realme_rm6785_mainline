@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -360,6 +361,8 @@ struct mtk_mutex_data {
 	const bool no_clk;
 };
 
+static DEFINE_SPINLOCK(mtk_mutex_claim_lock);
+
 struct mtk_mutex_ctx {
 	struct device			*dev;
 	struct clk			*clk;
@@ -369,6 +372,7 @@ struct mtk_mutex_ctx {
 	phys_addr_t			addr;
 	struct cmdq_client_reg		cmdq_reg;
 };
+
 
 static const u8 mt2701_mutex_mod[DDP_COMPONENT_ID_MAX] = {
 	[DDP_COMPONENT_BLS] = MT2701_MUTEX_MOD_DISP_BLS,
@@ -870,29 +874,70 @@ static const struct mtk_mutex_data mt8365_mutex_driver_data = {
 	.no_clk = true,
 };
 
-struct mtk_mutex *mtk_mutex_get(struct device *dev)
+static struct mtk_mutex *mtk_mutex_claim(struct device *dev, unsigned int first,
+					 unsigned int end)
 {
 	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
-	int i;
+	struct mtk_mutex *mutex = ERR_PTR(-EBUSY);
+	unsigned long flags;
+	unsigned int i;
 
-	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
+	if (!mtx)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	spin_lock_irqsave(&mtk_mutex_claim_lock, flags);
+	for (i = first; i < end; i++) {
 		if (!mtx->mutex[i].claimed) {
 			mtx->mutex[i].claimed = true;
-			return &mtx->mutex[i];
+			mutex = &mtx->mutex[i];
+			break;
 		}
+	}
+	spin_unlock_irqrestore(&mtk_mutex_claim_lock, flags);
+	return mutex;
+}
 
-	return ERR_PTR(-EBUSY);
+struct mtk_mutex *mtk_mutex_get(struct device *dev)
+{
+	return mtk_mutex_claim(dev, 0, MTK_MUTEX_MAX_HANDLES);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_get);
 
-void mtk_mutex_put(struct mtk_mutex *mutex)
+struct mtk_mutex *mtk_mutex_mdp_get(struct device *dev)
+{
+	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+
+	if (!mtx)
+		return ERR_PTR(-EPROBE_DEFER);
+	if (mtx->data != &mt6785_mutex_driver_data)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	/* Reserve the memory-path handle; never borrow display handles. */
+	return mtk_mutex_claim(dev, 6, 7);
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_mdp_get);
+
+int mtk_mutex_mdp_config(struct mtk_mutex *mutex, bool enable)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 
-	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data != &mt6785_mutex_driver_data || mutex->id != 6)
+		return -EOPNOTSUPP;
+	writel(enable ? BIT(2) | BIT(7) : 0,
+	       mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
+	writel(0, mtx->regs + DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_mdp_config);
 
+void mtk_mutex_put(struct mtk_mutex *mutex)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtk_mutex_claim_lock, flags);
 	mutex->claimed = false;
+	spin_unlock_irqrestore(&mtk_mutex_claim_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_put);
 
@@ -900,7 +945,17 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	return clk_prepare_enable(mtx->clk);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(mtx->dev);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(mtx->clk);
+	if (ret)
+		pm_runtime_put(mtx->dev);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
 
@@ -909,6 +964,7 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 	clk_disable_unprepare(mtx->clk);
+	pm_runtime_put(mtx->dev);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
 
@@ -1024,9 +1080,8 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 		return -ENODEV;
 	}
 
-	mtx->cmdq_reg.pkt_write(cmdq_pkt, mtx->cmdq_reg.subsys, en_addr, en_addr, 1);
-
-	return 0;
+	return mtx->cmdq_reg.pkt_write(cmdq_pkt, mtx->cmdq_reg.subsys, en_addr,
+				       en_addr, 1);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_enable_by_cmdq);
 
@@ -1138,6 +1193,7 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(mtx->clk), "Failed to get clock\n");
 	}
 
+	mtx->dev = dev;
 	mtx->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &regs);
 	if (IS_ERR(mtx->regs)) {
 		dev_err(dev, "Failed to map mutex registers\n");
@@ -1152,7 +1208,7 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mtx);
 
-	return 0;
+	return devm_pm_runtime_enable(dev);
 }
 
 static const struct of_device_id mutex_driver_dt_match[] = {

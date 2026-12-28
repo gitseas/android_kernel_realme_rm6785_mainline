@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config MTK_DIP_MT6785
+	tristate "MediaTek MT6785 ISP pass 2 (DIP) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	depends on PM
+	depends on VIDEO_DEV
+	depends on MTK_DVFSRC || !MTK_DVFSRC
+	select MEDIA_CONTROLLER
+	select V4L2_ISP
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	help
+	  Memory-to-memory driver for the second pass (DIP) of the MT6785
+	  image signal processor: turns raw Bayer frames into NV12 with
+	  black level, white balance, noise reduction, demosaicing, colour
+	  matrix and gamma, controlled through a parameter buffer, and into
+	  a second, down-scaled YUYV output.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called mtk-dip-mt6785.
+
+config MTK_DIP_MT6785_KUNIT_TEST
+	bool "KUnit tests of the MT6785 DIP driver" if !KUNIT_ALL_TESTS
+	depends on MTK_DIP_MT6785 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Checks the tile descriptions of the MT6785 DIP driver against
+	  reference blocks of an independent implementation, and the
+	  translation of its parameter blocks. The tests run when the driver
+	  is loaded.
+
+config MTK_MFB_MT6785
+	tristate "MediaTek MT6785 multi-frame blending (MFB) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	depends on PM
+	depends on VIDEO_DEV
+	depends on MTK_DVFSRC || !MTK_DVFSRC
+	select MEDIA_CONTROLLER
+	select V4L2_ISP
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	help
+	  Memory-to-memory driver for the multi-frame blending block of the
+	  MT6785 image signal processor: blends a reference image into a base
+	  image (NV12) under control of a per-pixel weight map and writes the
+	  blended image and the updated map. Multi-frame noise reduction runs
+	  it once per additional frame.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called mtk-mfb-mt6785.
+
+config MTK_MFB_MT6785_KUNIT_TEST
+	bool "KUnit tests of the MT6785 MFB driver" if !KUNIT_ALL_TESTS
+	depends on MTK_MFB_MT6785 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Checks the tile layout, the tile descriptions and the frame
+	  registers of a blend of the MT6785 MFB driver against fixed
+	  examples, and the translation of its parameter blocks. The tests
+	  run when the driver is loaded.
+
+	  If unsure, say N.

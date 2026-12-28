@@ -648,3 +648,5 @@
 #include "mt6785-xiaomi-rosemary-modem.dtsi"
 #include "mt6785-xiaomi-rosemary-camera.dtsi"
 #include "mt6785-xiaomi-rosemary-fingerprint.dtsi"
+
+#include "mt6785-xiaomi-rosemary-media-lab.dtsi"

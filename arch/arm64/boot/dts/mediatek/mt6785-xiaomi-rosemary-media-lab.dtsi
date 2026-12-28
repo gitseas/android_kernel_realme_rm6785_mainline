@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/* Offline topology only. MT6785 block descriptions from masterxq/linux, 49349c088c86c584710ec1be18176bd7d407b385. */
+&{/soc} {
+	dip: dip@15022000 {
+		compatible = "mediatek,mt6785-dip";
+		reg = <0 0x15022000 0 0x6000>;
+		interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&imgsys CLK_IMG_DIP>;
+		clock-names = "dip";
+		iommus = <&iommu M4U_PORT_IMG_IMGI>,
+			 <&iommu M4U_PORT_IMG_IMG2O>,
+			 <&iommu M4U_PORT_IMG_IMG3O>,
+			 <&iommu M4U_PORT_IMG_VIPI>,
+			 <&iommu M4U_PORT_IMG_LCEI>,
+			 <&iommu M4U_PORT_IMG_SMXI>,
+			 <&iommu M4U_PORT_IMG_SMXO>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_ISP>;
+		status = "disabled";
+	};
+	mfb: mfb@1502e000 {
+		compatible = "mediatek,mt6785-mfb";
+		reg = <0 0x1502e000 0 0x1000>;
+		interrupts = <GIC_SPI 300 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&imgsys CLK_IMG_MFB>;
+		clock-names = "mfb";
+		iommus = <&iommu M4U_PORT_IMG_MFB_RDMA0>,
+			 <&iommu M4U_PORT_IMG_MFB_RDMA1>,
+			 <&iommu M4U_PORT_IMG_MFB_WDMA>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_ISP>;
+		status = "disabled";
+	};
+	vcodec_dec: video-codec@16020000 {
+		compatible = "mediatek,mt6785-vcodec-dec";
+		reg = <0 0x16020000 0 0x10000>;
+		interrupts = <GIC_SPI 329 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&vdecsys CLK_VDEC_MAIN>;
+		clock-names = "vdec";
+		power-domains = <&spm MT6785_POWER_DOMAIN_VDEC>;
+		iommus = <&iommu M4U_PORT_VDEC_MC_EXT>,
+			 <&iommu M4U_PORT_VDEC_UFO_EXT>,
+			 <&iommu M4U_PORT_VDEC_PP_EXT>,
+			 <&iommu M4U_PORT_VDEC_PRED_RD_EXT>,
+			 <&iommu M4U_PORT_VDEC_PRED_WR_EXT>,
+			 <&iommu M4U_PORT_VDEC_PPWRAP_EXT>,
+			 <&iommu M4U_PORT_VDEC_TILE_EXT>,
+			 <&iommu M4U_PORT_VDEC_VLD_EXT>,
+			 <&iommu M4U_PORT_VDEC_VLD2_EXT>,
+			 <&iommu M4U_PORT_VDEC_AVC_MV_EXT>,
+			 <&iommu M4U_PORT_VDEC_UFO_ENC_EXT>,
+			 <&iommu M4U_PORT_VDEC_RG_CTRL_DMA_EXT>;
+		mediatek,vdecsys = <&vdecsys>;
+		status = "disabled";
+	};
+	vcodec_enc: video-codec@17020000 {
+		compatible = "mediatek,mt6785-vcodec-enc";
+		reg = <0 0x17020000 0 0x2000>;
+		interrupts = <GIC_SPI 270 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&vencsys CLK_VENC_MAIN>;
+		clock-names = "venc";
+		power-domains = <&spm MT6785_POWER_DOMAIN_VENC>;
+		iommus = <&iommu M4U_PORT_VENC_RCPU>,
+			 <&iommu M4U_PORT_VENC_REC>,
+			 <&iommu M4U_PORT_VENC_BSDMA>,
+			 <&iommu M4U_PORT_VENC_SV_COMV>,
+			 <&iommu M4U_PORT_VENC_RD_COMV>,
+			 <&iommu M4U_PORT_VENC_NBM_RDMA>,
+			 <&iommu M4U_PORT_VENC_NBM_RDMA_LITE>,
+			 <&iommu M4U_PORT_VENC_NBM_WDMA>,
+			 <&iommu M4U_PORT_VENC_NBM_WDMA_LITE>,
+			 <&iommu M4U_PORT_VENC_CUR_LUMA>,
+			 <&iommu M4U_PORT_VENC_CUR_CHROMA>,
+			 <&iommu M4U_PORT_VENC_REF_LUMA>,
+			 <&iommu M4U_PORT_VENC_REF_CHROMA>;
+		status = "disabled";
+	};
+	venc_jpg: jpeg-encoder@17030000 {
+		compatible = "mediatek,mt6785-jpgenc", "mediatek,mtk-jpgenc";
+		reg = <0 0x17030000 0 0x1000>;
+		interrupts = <GIC_SPI 271 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&vencsys CLK_VENC_JPGENC>;
+		clock-names = "jpgenc";
+		power-domains = <&spm MT6785_POWER_DOMAIN_VENC>;
+		iommus = <&iommu M4U_PORT_JPGENC_Y_RDMA>,
+			 <&iommu M4U_PORT_JPGENC_C_RDMA>,
+			 <&iommu M4U_PORT_JPGENC_Q_TABLE>,
+			 <&iommu M4U_PORT_JPGENC_BSDMA>;
+		status = "disabled";
+	};
+	video-converter@14001000 {
+		compatible = "mediatek,mt6785-mdp-linear";
+		reg = <0 0x14001000 0 0x1000>, <0 0x14005000 0 0x1000>;
+		reg-names = "reader", "writer";
+		clocks = <&mmsys CLK_MM_MDP_RDMA0>, <&mmsys CLK_MM_MDP_WROT0>;
+		clock-names = "reader", "writer";
+		power-domains = <&spm MT6785_POWER_DOMAIN_MM>;
+		iommus = <&iommu M4U_PORT_MDP_RDMA0>,
+			 <&iommu M4U_PORT_MDP_WROT0_R>, <&iommu M4U_PORT_MDP_WROT0_W>;
+		mboxes = <&gce 16 0>;
+		mediatek,mmsys = <&mmsys>;
+		mediatek,mutex = <&mutex>;
+		mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0 0x6000>;
+		mediatek,gce-events = <2 7 30 35>;
+		status = "disabled";
+	};
+};

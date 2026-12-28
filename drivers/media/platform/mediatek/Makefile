@@ -7,3 +7,5 @@ obj-y += mdp3/
 obj-y += seninf/
 obj-y += camsv/
 obj-y += cam/
+obj-y += isp/
+obj-y += mdp-linear/
