@@ -581,7 +581,12 @@
  * (the PMIC, pinctrl and the regulators are not used as overlay targets).
  */
 	accdet: accdet { };
-	auxadc: auxadc { };
+	/* LK supplies a single input index for the modem ADC. Keep the
+	 * reference format without activating a second ADC controller.
+	 */
+	auxadc: auxadc {
+		#io-channel-cells = <1>;
+	};
 	charger: charger { };
 	consys: consys { };
 	dsi_te: dsi_te { };
