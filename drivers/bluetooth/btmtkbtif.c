@@ -244,6 +244,9 @@ static int btmtkbtif_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 	struct sk_buff *skb;
 	long err;
 
+	if (!bacmp(bdaddr, BDADDR_ANY) || !bacmp(bdaddr, BDADDR_NONE))
+		return -EADDRNOTAVAIL;
+
 	skb = __hci_cmd_sync(hdev, 0xfc1a, sizeof(*bdaddr), bdaddr,
 			     HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
@@ -267,49 +270,55 @@ static int btmtkbtif_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
  * that case the right move is to learn it from the controller instead of
  * writing it.
  */
-static int btmtkbtif_apply_bdaddr(struct hci_dev *hdev)
+static int btmtkbtif_read_bdaddr(struct hci_dev *hdev, bdaddr_t *result)
 {
-	static const u8 any[ETH_ALEN];
-	bdaddr_t ctrl_addr;
+	struct hci_rp_read_bd_addr *rp;
 	struct sk_buff *skb;
-	u8 *p;
 	int err = 0;
 
-	if (ether_addr_equal((const u8 *)&hdev->bdaddr, any)) {
-		/* Read BD_ADDR (0x1009) and adopt what the controller reports. */
-		skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL,
-				     HCI_INIT_TIMEOUT);
-		if (IS_ERR(skb)) {
-			bt_dev_warn(hdev, "cannot read BD_ADDR (%ld), not writing one",
-				    PTR_ERR(skb));
-			return 0;
-		}
+	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
 
-		p = skb->data + sizeof(struct hci_ev_cmd_complete);
-		if (skb->len >= sizeof(struct hci_ev_cmd_complete) +
-				sizeof(struct hci_rp_read_bd_addr) &&
-		    p[0] == 0x00) {
-			memcpy(&ctrl_addr,
-			       &((struct hci_rp_read_bd_addr *)p)->bdaddr,
-			       sizeof(ctrl_addr));
-			if (!ether_addr_equal((u8 *)&ctrl_addr, any))
-				bacpy(&hdev->bdaddr, &ctrl_addr);
-		}
-		kfree_skb(skb);
+	/* hci_get_cmd_complete() has already consumed both event headers. */
+	rp = (struct hci_rp_read_bd_addr *)skb->data;
+	if (skb->len != sizeof(*rp))
+		err = -EPROTO;
+	else if (rp->status)
+		err = -EIO;
+	else if (!bacmp(&rp->bdaddr, BDADDR_ANY) || !bacmp(&rp->bdaddr, BDADDR_NONE))
+		err = -EADDRNOTAVAIL;
+	else
+		bacpy(result, &rp->bdaddr);
+	kfree_skb(skb);
+	return err;
+}
 
-		if (ether_addr_equal((u8 *)&hdev->bdaddr, any)) {
-			bt_dev_info(hdev, "controller reports no address either, leaving it alone");
-			return 0;
-		}
+static int btmtkbtif_apply_bdaddr(struct hci_dev *hdev)
+{
+	bdaddr_t expected, observed;
+	bool configured;
+	int err;
+
+	bacpy(&expected, &hdev->bdaddr);
+	configured = bacmp(&expected, BDADDR_ANY) && bacmp(&expected, BDADDR_NONE);
+	if (configured) {
+		err = btmtkbtif_set_bdaddr(hdev, &expected);
+		if (err)
+			return err;
 	}
 
-	err = btmtkbtif_set_bdaddr(hdev, &hdev->bdaddr);
-	if (!err)
-		bt_dev_info(hdev, "BD_ADDR %pMR applied", &hdev->bdaddr);
-	else
-		bt_dev_warn(hdev, "BD_ADDR write failed (%d)", err);
+	err = btmtkbtif_read_bdaddr(hdev, &observed);
+	/* The command-complete path itself may have changed hdev->bdaddr. */
+	bacpy(&hdev->bdaddr, &expected);
+	if (err)
+		return err;
+	if (configured && bacmp(&observed, &expected))
+		return -EIO;
 
-	return err;
+	bacpy(&hdev->bdaddr, &observed);
+	bt_dev_info(hdev, "BD_ADDR verified");
+	return 0;
 }
 
 static void btmtkbtif_rx_cb(void)
@@ -411,8 +420,7 @@ static int btmtkbtif_open(struct hci_dev *hdev)
 	 */
 	if (mtk_nvdata_get_bt_addr(addr)) {
 		bdaddr_from_ether(&hdev->bdaddr, addr);
-		bt_dev_info(hdev, "BD_ADDR %pMR from the factory record",
-			    &hdev->bdaddr);
+		bt_dev_info(hdev, "BD_ADDR from persistent record");
 	}
 
 	btdev->rx_thread = kthread_run(btmtkbtif_rx_kthread, btdev,
@@ -470,7 +478,7 @@ static int btmtkbtif_setup(struct hci_dev *hdev)
 	if (err)
 		bt_dev_warn(hdev, "BD_ADDR could not be re-applied (%d)", err);
 
-	return 0;
+	return err;
 }
 
 static int btmtkbtif_send(struct hci_dev *hdev, struct sk_buff *skb)
@@ -618,4 +626,5 @@ module_platform_driver(btmtkbtif_driver);
 
 MODULE_AUTHOR("The poco-m5s port");
 MODULE_DESCRIPTION("MediaTek MT6785 Bluetooth over the CONNSYS BTIF transport");
+MODULE_VERSION("2.0");
 MODULE_LICENSE("GPL");

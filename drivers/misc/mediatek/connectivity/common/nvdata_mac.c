@@ -169,8 +169,8 @@ static int nvdata_parse_override(const char *name, const struct firmware *fw,
 	}
 
 	if (!nvdata_addr_is_valid(parsed)) {
-		pr_warn("nvdata: %s holds no usable address (%pM), ignoring it\n",
-			name, parsed);
+		pr_warn("nvdata: %s holds no usable address, ignoring it\n",
+			name);
 		return -EINVAL;
 	}
 
@@ -222,8 +222,8 @@ static int nvdata_load_record(const char *name, unsigned int offset,
 	ether_addr_copy(addr, fw->data + offset);
 
 	if (!nvdata_addr_is_valid(addr)) {
-		pr_warn("nvdata: %s holds no usable address at byte %u (%pM), ignoring it\n",
-			name, offset, addr);
+		pr_warn("nvdata: %s holds no usable address at byte %u, ignoring it\n",
+			name, offset);
 		err = -EINVAL;
 		goto out;
 	}
