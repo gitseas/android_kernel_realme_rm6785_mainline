@@ -444,9 +444,16 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
 	if (ret < 0)
 		return ret;
 
+	/*
+	 * A failed read must never turn the zero-initialised local into
+	 * a cached +8 dB playback gain for the next DAPM activation.
+	 */
+	ret = regmap_read(priv->regmap, mc->reg, &reg);
+	if (ret)
+		return ret;
+
 	switch (mc->reg) {
 	case MT6359_ZCD_CON2:
-		regmap_read(priv->regmap, MT6359_ZCD_CON2, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL] =
 			(reg >> RG_AUDHPLGAIN_SFT) & RG_AUDHPLGAIN_MASK;
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR] =
@@ -455,7 +462,6 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
 		new_gain[1] = priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR];
 		break;
 	case MT6359_ZCD_CON1:
-		regmap_read(priv->regmap, MT6359_ZCD_CON1, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL] =
 			(reg >> RG_AUDLOLGAIN_SFT) & RG_AUDLOLGAIN_MASK;
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR] =
@@ -464,25 +470,21 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
 		new_gain[1] = priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR];
 		break;
 	case MT6359_ZCD_CON3:
-		regmap_read(priv->regmap, MT6359_ZCD_CON3, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL] =
 			(reg >> RG_AUDHSGAIN_SFT) & RG_AUDHSGAIN_MASK;
 		new_gain[0] = priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL];
 		break;
 	case MT6359_AUDENC_ANA_CON0:
-		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON0, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1] =
 			(reg >> RG_AUDPREAMPLGAIN_SFT) & RG_AUDPREAMPLGAIN_MASK;
 		new_gain[0] = priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP1];
 		break;
 	case MT6359_AUDENC_ANA_CON1:
-		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON1, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP2] =
 			(reg >> RG_AUDPREAMPRGAIN_SFT) & RG_AUDPREAMPRGAIN_MASK;
 		new_gain[0] = priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP2];
 		break;
 	case MT6359_AUDENC_ANA_CON2:
-		regmap_read(priv->regmap, MT6359_AUDENC_ANA_CON2, &reg);
 		priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP3] =
 			(reg >> RG_AUDPREAMP3GAIN_SFT) & RG_AUDPREAMP3GAIN_MASK;
 		new_gain[0] = priv->ana_gain[AUDIO_ANALOG_VOLUME_MICAMP3];
@@ -1128,6 +1130,7 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
+	int ret = 0;
 
 	dev_dbg(priv->dev, "%s(), event 0x%x, mux %u\n",
 		__func__, event, snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]));
@@ -1158,14 +1161,22 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		/* Set HS output stage (3'b111 = 8x) */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON10, 0x7000);
 
+		/*
+		 * Program gain before enabling the driver. Do not connect the
+		 * DAC if the gain write failed. A zero field selects +8 dB.
+		 */
+		ret = regmap_update_bits(priv->regmap, MT6359_ZCD_CON3,
+					 RG_AUDHSGAIN_MASK_SFT,
+					 priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL]);
+		if (ret) {
+			zcd_enable(priv, false, DEVICE_RCV);
+			return ret;
+		}
+
 		/* Enable HS driver bias circuits */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON6, 0x0092);
 		/* Enable HS driver core circuits */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON6, 0x0093);
-
-		/* Set HS gain to normal gain step by step */
-		regmap_write(priv->regmap, MT6359_ZCD_CON3,
-			     priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL]);
 
 		/* Enable AUD_CLK */
 		mt6359_set_decoder_clk(priv, true);
@@ -1191,7 +1202,7 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		mt6359_set_decoder_clk(priv, false);
 
 		/* decrease HS gain to minimum gain step by step */
-		regmap_write(priv->regmap, MT6359_ZCD_CON3, DL_GAIN_N_40DB);
+		ret = regmap_write(priv->regmap, MT6359_ZCD_CON3, DL_GAIN_N_40DB);
 
 		/* Disable HS driver core circuits */
 		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON6,
@@ -1207,7 +1218,7 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int mt_lo_event(struct snd_soc_dapm_widget *w,
@@ -1217,6 +1228,7 @@ static int mt_lo_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 	unsigned int mux = snd_soc_dapm_kcontrol_get_value(w->kcontrols[0]);
+	int ret = 0;
 
 	dev_dbg(priv->dev, "%s(), event 0x%x, mux %u\n",
 		__func__, event, mux);
@@ -1247,14 +1259,24 @@ static int mt_lo_event(struct snd_soc_dapm_widget *w,
 		/* Set LO STB enhance circuits */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON7, 0x0110);
 
+		/*
+		 * Program gain before enabling the driver. Do not connect the
+		 * DAC if the gain write failed. A zero field selects +8 dB.
+		 */
+		ret = regmap_update_bits(priv->regmap, MT6359_ZCD_CON1,
+					 DL_GAIN_REG_MASK,
+					 priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL] |
+					 (priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR]
+					  << RG_AUDLORGAIN_SFT));
+		if (ret) {
+			zcd_enable(priv, false, DEVICE_LO);
+			return ret;
+		}
+
 		/* Enable LO driver bias circuits */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON7, 0x0112);
 		/* Enable LO driver core circuits */
 		regmap_write(priv->regmap, MT6359_AUDDEC_ANA_CON7, 0x0113);
-
-		/* Set LO gain to normal gain step by step */
-		regmap_write(priv->regmap, MT6359_ZCD_CON1,
-			     priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL]);
 
 		/* Enable AUD_CLK */
 		mt6359_set_decoder_clk(priv, true);
@@ -1306,7 +1328,8 @@ static int mt_lo_event(struct snd_soc_dapm_widget *w,
 		mt6359_set_decoder_clk(priv, false);
 
 		/* decrease LO gain to minimum gain step by step */
-		regmap_write(priv->regmap, MT6359_ZCD_CON1, DL_GAIN_N_40DB);
+		ret = regmap_update_bits(priv->regmap, MT6359_ZCD_CON1,
+					 DL_GAIN_REG_MASK, DL_GAIN_N_40DB_REG);
 
 		/* Disable LO driver core circuits */
 		regmap_update_bits(priv->regmap, MT6359_AUDDEC_ANA_CON7,
@@ -1322,7 +1345,7 @@ static int mt_lo_event(struct snd_soc_dapm_widget *w,
 		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int mt_adc_clk_gen_event(struct snd_soc_dapm_widget *w,
