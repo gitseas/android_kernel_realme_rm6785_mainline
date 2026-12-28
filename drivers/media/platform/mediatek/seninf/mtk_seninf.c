@@ -1490,9 +1490,11 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 
 static const u32 mtk_seninf_mbus_codes[] = {
 	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
 	MEDIA_BUS_FMT_SGRBG10_1X10,
 	MEDIA_BUS_FMT_SRGGB10_1X10,
 	MEDIA_BUS_FMT_SBGGR8_1X8,
+	MEDIA_BUS_FMT_SGBRG8_1X8,
 	MEDIA_BUS_FMT_SGRBG8_1X8,
 	MEDIA_BUS_FMT_SRGGB8_1X8,
 };
@@ -1507,12 +1509,37 @@ static int mtk_seninf_enum_mbus_code(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int mtk_seninf_init_state(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *state)
+{
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	unsigned int i;
+
+	for (i = 0; i < sd->entity.num_pads; i++)
+		*v4l2_subdev_state_get_format(state, i) = seninf->fmt;
+	return 0;
+}
+
+static const struct v4l2_subdev_internal_ops mtk_seninf_internal_ops = {
+	.init_state = mtk_seninf_init_state,
+};
+
 static int mtk_seninf_get_fmt(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *fmt)
 {
 	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
 
+	if (fmt->pad >= sd->entity.num_pads)
+		return -EINVAL;
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		if (!state)
+			return -EINVAL;
+		fmt->format = *v4l2_subdev_state_get_format(state, fmt->pad);
+		return 0;
+	}
+	if (fmt->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
 	fmt->format = seninf->fmt;
 	return 0;
 }
@@ -1537,6 +1564,20 @@ static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
 	fmt->format.width = clamp_t(u32, fmt->format.width, 32, 4640);
 	fmt->format.height = clamp_t(u32, fmt->format.height, 16, 3488);
 	fmt->format.field = V4L2_FIELD_NONE;
+	if (fmt->pad >= sd->entity.num_pads)
+		return -EINVAL;
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		if (!state)
+			return -EINVAL;
+		*v4l2_subdev_state_get_format(state, fmt->pad) = fmt->format;
+		if (fmt->pad != MTK_SENINF_PAD_SOURCE)
+			*v4l2_subdev_state_get_format(state, MTK_SENINF_PAD_SOURCE) = fmt->format;
+		return 0;
+	}
+	if (fmt->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+	if (media_entity_is_streaming(&sd->entity))
+		return -EBUSY;
 	seninf->fmt = fmt->format;
 	if (fmt->pad < mtk_seninf_pads(seninf) && fmt->pad != MTK_SENINF_PAD_SOURCE)
 		seninf->active_sink_pad = fmt->pad;
@@ -1671,6 +1712,7 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 	/* The receiver is a subdevice in the pipeline: sink pad from the sensor, source to CAMSV. */
 	v4l2_subdev_init(&seninf->sd, &mtk_seninf_subdev_ops);
 	seninf->sd.dev = dev;
+	seninf->sd.internal_ops = &mtk_seninf_internal_ops;
 	seninf->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	seninf->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
 	strscpy(seninf->sd.name, dev_name(dev), sizeof(seninf->sd.name));

@@ -236,6 +236,13 @@ static const struct camsv_fmt camsv_formats[] = {
 		.pak_mode = CAMSV_PAK_RAW8,
 	},
 	{
+		.fourcc = V4L2_PIX_FMT_SGBRG8,
+		.desc = "8-bit Bayer GBGB/RGRG",
+		.packed_raw10 = false,
+		.fmt_sel = CAMSV_FMT_RAW8,
+		.pak_mode = CAMSV_PAK_RAW8,
+	},
+	{
 		.fourcc = V4L2_PIX_FMT_SGRBG8,
 		.desc = "8-bit Bayer GRGR/BGBG",
 		.packed_raw10 = false,
@@ -244,7 +251,7 @@ static const struct camsv_fmt camsv_formats[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_SRGGB8,
-		.desc = "8-bit Bayer RGGB/GBRG",
+		.desc = "8-bit Bayer RGRG/GBGB",
 		.packed_raw10 = false,
 		.fmt_sel = CAMSV_FMT_RAW8,
 		.pak_mode = CAMSV_PAK_RAW8,
@@ -794,9 +801,11 @@ static const struct v4l2_file_operations camsv_fops = {
 
 static const u32 camsv_mbus_codes[] = {
 	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
 	MEDIA_BUS_FMT_SGRBG10_1X10,
 	MEDIA_BUS_FMT_SRGGB10_1X10,
 	MEDIA_BUS_FMT_SBGGR8_1X8,
+	MEDIA_BUS_FMT_SGBRG8_1X8,
 	MEDIA_BUS_FMT_SGRBG8_1X8,
 	MEDIA_BUS_FMT_SRGGB8_1X8,
 };
@@ -811,12 +820,37 @@ static int camsv_subdev_enum_mbus_code(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int camsv_subdev_init_state(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *state)
+{
+	struct mtk_camsv *camsv = container_of(sd, struct mtk_camsv, subdev);
+	unsigned int i;
+
+	for (i = 0; i < sd->entity.num_pads; i++)
+		*v4l2_subdev_state_get_format(state, i) = camsv->mbus_fmt;
+	return 0;
+}
+
+static const struct v4l2_subdev_internal_ops camsv_subdev_internal_ops = {
+	.init_state = camsv_subdev_init_state,
+};
+
 static int camsv_subdev_get_fmt(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_format *fmt)
 {
 	struct mtk_camsv *camsv = container_of(sd, struct mtk_camsv, subdev);
 
+	if (fmt->pad >= sd->entity.num_pads)
+		return -EINVAL;
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		if (!state)
+			return -EINVAL;
+		fmt->format = *v4l2_subdev_state_get_format(state, fmt->pad);
+		return 0;
+	}
+	if (fmt->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
 	fmt->format = camsv->mbus_fmt;
 	return 0;
 }
@@ -841,6 +875,20 @@ static int camsv_subdev_set_fmt(struct v4l2_subdev *sd,
 	fmt->format.width = clamp_t(u32, fmt->format.width, 32, CAMSV_MAX_WIDTH) & ~3U;
 	fmt->format.height = clamp_t(u32, fmt->format.height, 16, CAMSV_MAX_HEIGHT) & ~1U;
 	fmt->format.field = V4L2_FIELD_NONE;
+	if (fmt->pad >= sd->entity.num_pads)
+		return -EINVAL;
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+		if (!state)
+			return -EINVAL;
+		*v4l2_subdev_state_get_format(state, fmt->pad) = fmt->format;
+		if (fmt->pad != 1)
+			*v4l2_subdev_state_get_format(state, 1) = fmt->format;
+		return 0;
+	}
+	if (fmt->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+	if (media_entity_is_streaming(&sd->entity))
+		return -EBUSY;
 	camsv->mbus_fmt = fmt->format;
 
 	return 0;
@@ -1026,6 +1074,7 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	/* The sink side of the pipeline: linked from the receiver's source pad. */
 	camsv->subdev.dev = dev;
 	v4l2_subdev_init(&camsv->subdev, &camsv_subdev_ops);
+	camsv->subdev.internal_ops = &camsv_subdev_internal_ops;
 	camsv->subdev.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	camsv->subdev.entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 	strscpy(camsv->subdev.name, dev_name(dev), sizeof(camsv->subdev.name));
