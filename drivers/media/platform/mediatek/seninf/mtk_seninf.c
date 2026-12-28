@@ -278,6 +278,8 @@ static struct media_pad *mtk_seninf_upstream(struct mtk_seninf *seninf)
 
 	if (count == 1)
 		return found;
+	if (count > 1)
+		return ERR_PTR(-EBUSY);
 
 	if (seninf->active_sink_pad >= 0)
 		return mtk_seninf_sink_pad(seninf, seninf->active_sink_pad);
@@ -1614,6 +1616,27 @@ static const struct v4l2_subdev_ops mtk_seninf_subdev_ops = {
 	.pad = &mtk_seninf_pad_ops,
 };
 
+static int mtk_seninf_link_setup(struct media_entity *entity,
+				 const struct media_pad *local,
+				 const struct media_pad *remote, u32 flags)
+{
+	struct media_pad *pad;
+
+	if (!(local->flags & MEDIA_PAD_FL_SINK) || !(flags & MEDIA_LNK_FL_ENABLED))
+		return 0;
+	media_entity_for_each_pad(entity, pad) {
+		if (pad != local && (pad->flags & MEDIA_PAD_FL_SINK) &&
+		    media_pad_remote_pad_first(pad))
+			return -EBUSY;
+	}
+	return 0;
+}
+
+static const struct media_entity_operations mtk_seninf_entity_ops = {
+	.link_setup = mtk_seninf_link_setup,
+	.link_validate = v4l2_subdev_link_validate,
+};
+
 static int mtk_seninf_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1715,6 +1738,7 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 	seninf->sd.internal_ops = &mtk_seninf_internal_ops;
 	seninf->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	seninf->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	seninf->sd.entity.ops = &mtk_seninf_entity_ops;
 	strscpy(seninf->sd.name, dev_name(dev), sizeof(seninf->sd.name));
 	seninf->pads[0].flags = MEDIA_PAD_FL_SINK;
 	seninf->pads[1].flags = MEDIA_PAD_FL_SINK;
@@ -1725,12 +1749,13 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		goto err_debugfs;
 
 	seninf->cam = mtk_cam_core_get(dev);
-	if (seninf->cam) {
-		/* The pipeline's async notifier collects the entities and makes the links. */
-		ret = v4l2_async_register_subdev(&seninf->sd);
-		if (ret)
-			goto err_entity;
+	if (!seninf->cam) {
+		ret = -EPROBE_DEFER;
+		goto err_entity;
 	}
+	ret = v4l2_async_register_subdev(&seninf->sd);
+	if (ret)
+		goto err_entity;
 
 	dev_info(dev, "receiver on, CSI2_EN 0x%08x, packet counter %u\n",
 		 readl(seninf_inst(seninf) + SENINF_CSI2_EN),
@@ -1749,6 +1774,16 @@ err_debugfs:
 	return ret;
 }
 
+static void mtk_seninf_remove(struct platform_device *pdev)
+{
+	struct mtk_seninf *seninf = platform_get_drvdata(pdev);
+
+	v4l2_async_unregister_subdev(&seninf->sd);
+	cancel_delayed_work_sync(&seninf->late_counters);
+	debugfs_remove_recursive(seninf->debugfs);
+	media_entity_cleanup(&seninf->sd.entity);
+}
+
 static const struct of_device_id mtk_seninf_of_ids[] = {
 	{ .compatible = "mediatek,mt6785-seninf" },
 	{ /* sentinel */ }
@@ -1757,6 +1792,7 @@ MODULE_DEVICE_TABLE(of, mtk_seninf_of_ids);
 
 static struct platform_driver mtk_seninf_driver = {
 	.probe = mtk_seninf_probe,
+	.remove = mtk_seninf_remove,
 	.driver = {
 		.name = "mtk-seninf",
 		.of_match_table = mtk_seninf_of_ids,

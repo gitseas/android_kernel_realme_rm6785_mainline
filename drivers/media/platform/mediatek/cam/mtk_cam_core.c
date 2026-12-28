@@ -23,33 +23,29 @@
 
 #include "mtk_cam_core.h"
 
-static struct mtk_cam_core *mtk_cam_core_from_np(struct device_node *np)
+struct mtk_cam_core *mtk_cam_core_get(struct device *dev)
 {
+	struct mtk_cam_core *cam = NULL;
 	struct platform_device *pdev;
-	struct device_node *cam_np;
-	struct device *dev;
+	struct device_node *np;
 
+	np = of_parse_phandle(dev->of_node, "mediatek,cam", 0);
 	if (!np)
 		return NULL;
-
-	cam_np = of_parse_phandle(np, "mediatek,cam", 0);
-	if (!cam_np)
-		return NULL;
-
-	pdev = of_find_device_by_node(cam_np);
-	of_node_put(cam_np);
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
 	if (!pdev)
 		return NULL;
 
-	dev = &pdev->dev;
-	put_device(dev);
-
-	return dev_get_drvdata(dev);
-}
-
-struct mtk_cam_core *mtk_cam_core_get(struct device *dev)
-{
-	return mtk_cam_core_from_np(dev->of_node);
+	/* Refuse a half-initialized supplier. Detach consumers before it. */
+	if (device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER) &&
+	    device_trylock(&pdev->dev)) {
+		if (device_is_bound(&pdev->dev))
+			cam = platform_get_drvdata(pdev);
+		device_unlock(&pdev->dev);
+	}
+	put_device(&pdev->dev);
+	return cam;
 }
 EXPORT_SYMBOL_GPL(mtk_cam_core_get);
 
@@ -66,8 +62,7 @@ EXPORT_SYMBOL_GPL(mtk_cam_core_put);
  *  - for each of this entity's *sink* pads, the firmware endpoint that pad is wired to names the
  *    entity that feeds it; that entity is the source and this pad the destination, which is
  *    exactly `v4l2_create_fwnode_links_to_pad(source_sd, sink_pad, flags)`;
- *  - the subdevice nodes are registered once the receiver and the engine are present, rather than
- *    in `.complete()`, which upstream reaches only when every match has bound.
+ *  - register the nodes that have arrived even if an optional sensor is absent.
  */
 static struct v4l2_subdev *cam_subdev_by_node(struct mtk_cam_core *cam,
 					      struct device_node *np)
@@ -85,7 +80,7 @@ static struct v4l2_subdev *cam_subdev_by_node(struct mtk_cam_core *cam,
 }
 
 /*
- * The node this entity's pad @pad is wired to, through the endpoint the device tree declares.
+ * The node this entity's pad @pad is wired to, as a referenced remote endpoint.
  * Pad numbering follows the ports: pad N is port N of the entity's node, whether the node spells
  * it as one "port" or as "ports/port@N" (of_graph_get_port_by_id() handles both).
  */
@@ -102,12 +97,7 @@ static struct device_node *cam_pad_remote_of(struct device_node *np, unsigned in
 	if (!ep)
 		return NULL;
 
-	/*
-	 * The remote *device* node, not the remote endpoint: a subdevice's fwnode is its device node,
-	 * and comparing an endpoint against it can never match. of_graph_get_remote_port_parent()
-	 * walks endpoint -> port -> device and takes its own reference, which the caller puts.
-	 */
-	remote = of_graph_get_remote_port_parent(ep);
+	remote = of_graph_get_remote_endpoint(ep);
 	of_node_put(ep);
 
 	return remote;
@@ -117,7 +107,7 @@ static struct device_node *cam_pad_remote_of(struct device_node *np, unsigned in
  * Make every link whose two ends are registered by now, skipping the ones already there. Called
  * from each .bound(), so the last arrival completes the graph whatever the bind order is.
  */
-static void mtk_cam_core_make_links(struct mtk_cam_core *cam)
+static int mtk_cam_core_make_links(struct mtk_cam_core *cam)
 {
 	unsigned int i;
 
@@ -127,52 +117,58 @@ static void mtk_cam_core_make_links(struct mtk_cam_core *cam)
 
 		for (p = 0; p < sd->entity.num_pads; p++) {
 			struct media_pad *pad = &sd->entity.pads[p];
-			struct device_node *remote_np;
+			struct device_node *remote, *np;
 			struct v4l2_subdev *src;
-			struct device_node *remote_np_cache;
 			int ret, src_pad;
+			u32 flags;
 
 			if (!(pad->flags & MEDIA_PAD_FL_SINK))
 				continue;
-
-			remote_np = cam_pad_remote_of(sd->dev->of_node, p);
-			if (!remote_np) {
-				dev_info(cam->dev, "link try %s:%u: no endpoint in the tree\n",
-					 sd->name, p);
+			remote = cam_pad_remote_of(sd->dev->of_node, p);
+			if (!remote)
 				continue;
-			}
 
-			src = cam_subdev_by_node(cam, remote_np);
-			remote_np_cache = remote_np;
+			np = of_graph_get_port_parent(remote);
+			src = cam_subdev_by_node(cam, np);
+			of_node_put(np);
 			if (!src) {
-				dev_info(cam->dev, "link try %s:%u: remote %pOF not bound yet\n",
-					 sd->name, p, remote_np);
-				of_node_put(remote_np);
+				of_node_put(remote);
 				continue;
 			}
 			src_pad = media_entity_get_fwnode_pad(&src->entity,
-							      of_fwnode_handle(remote_np_cache),
+							      of_fwnode_handle(remote),
 							      MEDIA_PAD_FL_SOURCE);
+			of_node_put(remote);
 			if (src_pad < 0)
-				src_pad = 0;
-
-			/*
-			 * media_create_pad_link() adds a link even when one already exists, so the
-			 * existing ones have to be looked up first - otherwise every bind round adds
-			 * another copy (disp42 had three for one pair).
-			 */
-			if (media_entity_find_link(&src->entity.pads[src_pad],
-						   &sd->entity.pads[p])) {
-				dev_info(cam->dev, "link %s:%d -> %s:%u already there\n",
-					 src->name, src_pad, sd->name, p);
+				return src_pad;
+			if (media_entity_find_link(&src->entity.pads[src_pad], pad))
 				continue;
-			}
 
-			ret = media_create_pad_link(&src->entity, src_pad, &sd->entity, p,
-						    MEDIA_LNK_FL_ENABLED);
-			dev_info(cam->dev, "link try %s:%d -> %s:%u: %d\n", src->name,
-				 src_pad, sd->name, p, ret);
+			flags = src->entity.function == MEDIA_ENT_F_CAM_SENSOR ? 0 :
+				MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE;
+			ret = media_create_pad_link(&src->entity, src_pad, &sd->entity, p, flags);
+			if (ret)
+				return ret;
 		}
+	}
+	return 0;
+}
+
+static void mtk_cam_core_unbind(struct v4l2_async_notifier *notifier,
+				struct v4l2_subdev *sd,
+				struct v4l2_async_connection *asc)
+{
+	struct mtk_cam_core *cam = container_of(notifier, struct mtk_cam_core, notifier);
+	unsigned int i;
+
+	for (i = 0; i < cam->n_entities; i++) {
+		if (cam->entities[i].sd != sd)
+			continue;
+		cam->n_entities--;
+		cam->entities[i] = cam->entities[cam->n_entities];
+		cam->entities[cam->n_entities].sd = NULL;
+		cam->entities[cam->n_entities].np = NULL;
+		return;
 	}
 }
 
@@ -180,45 +176,31 @@ static int mtk_cam_core_bound(struct v4l2_async_notifier *notifier,
 			      struct v4l2_subdev *sd,
 			      struct v4l2_async_connection *asc)
 {
-	struct mtk_cam_core *cam =
-		container_of(notifier, struct mtk_cam_core, notifier);
-	struct v4l2_subdev *seninf = NULL, *camsv = NULL;
-	unsigned int i;
+	struct mtk_cam_core *cam = container_of(notifier, struct mtk_cam_core, notifier);
+	unsigned int i = cam->n_entities;
+	int ret;
 
-	if (cam->n_entities < ARRAY_SIZE(cam->entities)) {
-		cam->entities[cam->n_entities].sd = sd;
-		cam->entities[cam->n_entities].np = sd->dev ? sd->dev->of_node : NULL;
-		cam->n_entities++;
-	}
+	if (!sd->dev || !sd->dev->of_node)
+		return -EINVAL;
+	if (i >= ARRAY_SIZE(cam->entities))
+		return -ENOSPC;
+	if (cam_subdev_by_node(cam, sd->dev->of_node))
+		return -EEXIST;
 
-	dev_info(cam->dev, "%s bound (%u entities)\n", sd->name, cam->n_entities);
-
-	mtk_cam_core_make_links(cam);
-
-	for (i = 0; i < cam->n_entities; i++) {
-		if (!strncmp(cam->entities[i].sd->name, "1a040000", 8))
-			seninf = cam->entities[i].sd;
-		if (!strncmp(cam->entities[i].sd->name, "1a050000", 8))
-			camsv = cam->entities[i].sd;
-	}
-
-	/*
-	 * Nodes for whoever has bound so far. The helper skips subdevices that already have one
-	 * (drivers/media/v4l2-core/v4l2-device.c:201-206), so calling it on every bind is what gives
-	 * a late arrival - imx355 was last in disp38 - its node too.
-	 */
-	if (seninf && camsv) {
-		int ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
-
-		if (ret && ret != -EEXIST)
-			dev_dbg(cam->dev, "subdev nodes: %d\n", ret);
-	}
-
-	return 0;
+	cam->entities[i].sd = sd;
+	cam->entities[i].np = sd->dev->of_node;
+	cam->n_entities++;
+	ret = mtk_cam_core_make_links(cam);
+	if (!ret)
+		ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
+	if (ret)
+		mtk_cam_core_unbind(notifier, sd, asc);
+	return ret;
 }
 
 static const struct v4l2_async_notifier_operations mtk_cam_core_nf_ops = {
 	.bound = mtk_cam_core_bound,
+	.unbind = mtk_cam_core_unbind,
 };
 
 static const struct of_device_id mtk_cam_core_async_matches[] = {
@@ -271,21 +253,18 @@ static int mtk_cam_core_probe(struct platform_device *pdev)
 
 	/* Watch every camera entity of the SoC: the sensors, the receiver and the engine. */
 	for (i = 0; i < ARRAY_SIZE(mtk_cam_core_async_matches) - 1; i++) {
-		struct device_node *np, *next;
+		struct device_node *np;
 
-		/* Keep the reference until the next search starts: it uses this node as its base. */
-		for (np = of_find_compatible_node(NULL, NULL,
-						  mtk_cam_core_async_matches[i].compatible);
-		     np; np = next) {
+		for_each_compatible_node(np, NULL, mtk_cam_core_async_matches[i].compatible) {
 			struct v4l2_async_connection *asc;
 
-			next = of_find_compatible_node(np, NULL,
-						       mtk_cam_core_async_matches[i].compatible);
+			if (!of_device_is_available(np))
+				continue;
 			asc = v4l2_async_nf_add_fwnode(&cam->notifier,
 						       of_fwnode_handle(np),
 						       struct v4l2_async_connection);
-			of_node_put(np);
 			if (IS_ERR(asc)) {
+				of_node_put(np);
 				ret = PTR_ERR(asc);
 				goto err_nf;
 			}
@@ -308,6 +287,7 @@ err_nf:
 	media_device_unregister(&cam->mdev);
 err_v4l2:
 	v4l2_device_unregister(&cam->v4l2_dev);
+	media_device_cleanup(&cam->mdev);
 
 	return ret;
 }

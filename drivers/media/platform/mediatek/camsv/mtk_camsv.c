@@ -1028,8 +1028,14 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	 * reports idle, which is what the phone measured as "reset did not settle").
 	 */
 	camsv->main_clk = devm_clk_get_optional(dev, "main");
+	if (IS_ERR(camsv->main_clk))
+		return PTR_ERR(camsv->main_clk);
 	camsv->tg_clk = devm_clk_get_optional(dev, "tg");
+	if (IS_ERR(camsv->tg_clk))
+		return PTR_ERR(camsv->tg_clk);
 	camsv->gals_clk = devm_clk_get_optional(dev, "gals");
+	if (IS_ERR(camsv->gals_clk))
+		return PTR_ERR(camsv->gals_clk);
 
 	/* the engine writes a per-frame header to FRAME_WRITE_BASE: give it memory, not address 0 */
 	camsv->scratch = dmam_alloc_coherent(dev, CAMSV_SCRATCH_SIZE, &camsv->scratch_dma, GFP_KERNEL);
@@ -1094,8 +1100,10 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	 * before it has probed this one defers rather than registers without it.
 	 */
 	camsv->cam = mtk_cam_core_get(dev);
-	if (!camsv->cam)
-		return -EPROBE_DEFER;
+	if (!camsv->cam) {
+		ret = -EPROBE_DEFER;
+		goto err_subdev;
+	}
 
 	strscpy(camsv->vdev.name, "mtk-camsv", sizeof(camsv->vdev.name));
 	camsv->vdev.v4l2_dev = NULL;
@@ -1120,43 +1128,40 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_subdev;
 
-	ret = video_register_device(&camsv->vdev, VFL_TYPE_VIDEO, -1);
-	if (ret)
-		goto err_subdev;
-
-	/* The pipeline's async notifier collects the entities and makes the links. */
-	ret = v4l2_async_register_subdev(&camsv->subdev);
-	if (ret)
-		goto err_video;
-
 	ret = devm_request_irq(dev, camsv->irq, mtk_camsv_irq, 0, dev_name(dev), camsv);
 	if (ret)
-		goto err_video;
+		goto err_entity;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
+		goto err_entity;
+
+	ret = video_register_device(&camsv->vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_entity;
+
+	ret = v4l2_async_register_subdev(&camsv->subdev);
+	if (ret)
 		goto err_video;
 
-	/*
-	 * The video node is an entity of its own in the graph; without a link from the engine's
-	 * subdevice the pipeline cannot be validated at STREAMON.
-	 */
-	if (!media_create_pad_link(&camsv->subdev.entity, 1, &camsv->vdev.entity, 0,
-				   MEDIA_LNK_FL_ENABLED))
-		dev_info(dev, "link %s -> video%d\n", camsv->subdev.name,
-			 camsv->vdev.num);
+	ret = media_create_pad_link(&camsv->subdev.entity, 1, &camsv->vdev.entity, 0,
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		goto err_async;
 
 	dev_info(dev, "raw capture on /dev/video%d\n", camsv->vdev.num);
-
 	return 0;
 
+err_async:
+	v4l2_async_unregister_subdev(&camsv->subdev);
 err_video:
 	video_unregister_device(&camsv->vdev);
+err_entity:
+	media_entity_cleanup(&camsv->vdev.entity);
 err_subdev:
 	media_entity_cleanup(&camsv->subdev.entity);
-
 	return ret;
 }
 
@@ -1164,8 +1169,9 @@ static void mtk_camsv_remove(struct platform_device *pdev)
 {
 	struct mtk_camsv *camsv = platform_get_drvdata(pdev);
 
-	video_unregister_device(&camsv->vdev);
 	v4l2_async_unregister_subdev(&camsv->subdev);
+	vb2_video_unregister_device(&camsv->vdev);
+	media_entity_cleanup(&camsv->vdev.entity);
 	media_entity_cleanup(&camsv->subdev.entity);
 }
 
