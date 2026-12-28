@@ -35,6 +35,7 @@ struct st_nci_i2c_phy {
 	struct llt_ndlc *ndlc;
 
 	bool irq_active;
+	bool removing;
 
 	struct gpio_desc *gpiod_reset;
 
@@ -54,14 +55,17 @@ static int st_nci_i2c_enable(void *phy_id)
 {
 	struct st_nci_i2c_phy *phy = phy_id;
 
+	if (READ_ONCE(phy->removing))
+		return -ENODEV;
 	gpiod_set_value(phy->gpiod_reset, 0);
 	usleep_range(10000, 15000);
 	gpiod_set_value(phy->gpiod_reset, 1);
 	usleep_range(80000, 85000);
 
-	if (phy->ndlc->powered == 0 && phy->irq_active == 0) {
+	if (!xchg(&phy->irq_active, true)) {
+		/* The first IRQ may run before ndlc_open() returns. */
+		WRITE_ONCE(phy->ndlc->powered, 1);
 		enable_irq(phy->i2c_dev->irq);
-		phy->irq_active = true;
 	}
 
 	return 0;
@@ -71,8 +75,8 @@ static void st_nci_i2c_disable(void *phy_id)
 {
 	struct st_nci_i2c_phy *phy = phy_id;
 
-	disable_irq_nosync(phy->i2c_dev->irq);
-	phy->irq_active = false;
+	if (xchg(&phy->irq_active, false))
+		disable_irq_nosync(phy->i2c_dev->irq);
 }
 
 /*
@@ -130,13 +134,13 @@ static int st_nci_i2c_read(struct st_nci_i2c_phy *phy,
 	if (r != ST_NCI_I2C_MIN_SIZE)
 		return -EREMOTEIO;
 
-	len = be16_to_cpu(*(__be16 *) (buf + 2));
+	len = buf[3];
 	if (len > ST_NCI_I2C_MAX_SIZE) {
 		nfc_err(&client->dev, "invalid frame len\n");
 		return -EBADMSG;
 	}
 
-	*skb = alloc_skb(ST_NCI_I2C_MIN_SIZE + len, GFP_KERNEL);
+	*skb = alloc_skb(2 * ST_NCI_I2C_MIN_SIZE + len, GFP_KERNEL);
 	if (*skb == NULL)
 		return -ENOMEM;
 
@@ -178,7 +182,7 @@ static irqreturn_t st_nci_irq_thread_fn(int irq, void *phy_id)
 	if (phy->ndlc->hard_fault)
 		return IRQ_HANDLED;
 
-	if (!phy->ndlc->powered) {
+	if (!READ_ONCE(phy->ndlc->powered)) {
 		st_nci_i2c_disable(phy);
 		return IRQ_HANDLED;
 	}
@@ -251,6 +255,14 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 	phy->se_status.is_uicc_present =
 				device_property_read_bool(dev, "uicc-present");
 
+	/* Reserve a masked line before publishing a user-visible NCI device. */
+	r = devm_request_threaded_irq(dev, client->irq, NULL,
+				      st_nci_irq_thread_fn,
+				      IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				      ST_NCI_DRIVER_NAME, phy);
+	if (r)
+		return dev_err_probe(dev, r, "cannot request IRQ\n");
+
 	r = ndlc_probe(phy, &i2c_phy_ops, &client->dev,
 			ST_NCI_FRAME_HEADROOM, ST_NCI_FRAME_TAILROOM,
 			&phy->ndlc, &phy->se_status);
@@ -259,14 +271,6 @@ static int st_nci_i2c_probe(struct i2c_client *client)
 		return r;
 	}
 
-	phy->irq_active = true;
-	r = devm_request_threaded_irq(&client->dev, client->irq, NULL,
-				st_nci_irq_thread_fn,
-				IRQF_ONESHOT,
-				ST_NCI_DRIVER_NAME, phy);
-	if (r < 0)
-		nfc_err(&client->dev, "Unable to register IRQ handler\n");
-
 	return r;
 }
 
@@ -274,6 +278,9 @@ static void st_nci_i2c_remove(struct i2c_client *client)
 {
 	struct st_nci_i2c_phy *phy = i2c_get_clientdata(client);
 
+	WRITE_ONCE(phy->removing, true);
+	/* Hold one terminal mask until devm releases the IRQ. */
+	disable_irq(client->irq);
 	ndlc_remove(phy->ndlc);
 }
 

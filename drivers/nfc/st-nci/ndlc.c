@@ -36,18 +36,16 @@
 #define PCB_FRAME_CRC_INFO_NOTPRESENT	0x00
 #define PCB_FRAME_CRC_INFO_MASK		PCB_FRAME_CRC_INFO_PRESENT
 
-#define NDLC_DUMP_SKB(info, skb)                                 \
-do {                                                             \
-	pr_debug("%s:\n", info);                                 \
-	print_hex_dump(KERN_DEBUG, "ndlc: ", DUMP_PREFIX_OFFSET, \
-			16, 1, skb->data, skb->len, 0);          \
-} while (0)
+#define NDLC_DUMP_SKB(info, skb) pr_debug("%s: %u bytes\n", info, (skb)->len)
 
 int ndlc_open(struct llt_ndlc *ndlc)
 {
-	/* toggle reset pin */
-	ndlc->ops->enable(ndlc->phy_id);
-	ndlc->powered = 1;
+	int ret;
+
+	ret = ndlc->ops->enable(ndlc->phy_id);
+	if (ret)
+		return ret;
+	WRITE_ONCE(ndlc->powered, 1);
 	return 0;
 }
 EXPORT_SYMBOL(ndlc_open);
@@ -56,16 +54,16 @@ void ndlc_close(struct llt_ndlc *ndlc)
 {
 	struct nci_mode_set_cmd cmd;
 
+	if (!READ_ONCE(ndlc->powered))
+		return;
 	cmd.cmd_type = ST_NCI_SET_NFC_MODE;
 	cmd.mode = 0;
 
-	/* toggle reset pin */
-	ndlc->ops->enable(ndlc->phy_id);
+	if (!ndlc->ops->enable(ndlc->phy_id))
+		nci_prop_cmd(ndlc->ndev, ST_NCI_CORE_PROP,
+			     sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
 
-	nci_prop_cmd(ndlc->ndev, ST_NCI_CORE_PROP,
-		     sizeof(struct nci_mode_set_cmd), (__u8 *)&cmd);
-
-	ndlc->powered = 0;
+	WRITE_ONCE(ndlc->powered, 0);
 	ndlc->ops->disable(ndlc->phy_id);
 }
 EXPORT_SYMBOL(ndlc_close);
@@ -101,6 +99,7 @@ static void llt_ndlc_send_queue(struct llt_ndlc *ndlc)
 		r = ndlc->ops->write(ndlc->phy_id, skb);
 		if (r < 0) {
 			ndlc->hard_fault = r;
+			kfree_skb(skb);
 			break;
 		}
 		time_sent = jiffies;
@@ -157,6 +156,7 @@ static void llt_ndlc_rcv_queue(struct llt_ndlc *ndlc)
 		pcb = skb->data[0];
 		skb_pull(skb, 1);
 		if ((pcb & PCB_TYPE_MASK) == PCB_TYPE_SUPERVISOR) {
+			kfree_skb(skb);
 			switch (pcb & PCB_SYNC_MASK) {
 			case PCB_SYNC_ACK:
 				skb = skb_dequeue(&ndlc->ack_pending_q);
@@ -182,7 +182,6 @@ static void llt_ndlc_rcv_queue(struct llt_ndlc *ndlc)
 					  msecs_to_jiffies(NDLC_TIMER_T1_WAIT));
 				break;
 			default:
-				kfree_skb(skb);
 				break;
 			}
 		} else if ((pcb & PCB_TYPE_MASK) == PCB_TYPE_DATAFRAME) {
@@ -282,17 +281,17 @@ EXPORT_SYMBOL(ndlc_probe);
 
 void ndlc_remove(struct llt_ndlc *ndlc)
 {
-	/* cancel timers */
-	timer_delete_sync(&ndlc->t1_timer);
-	timer_delete_sync(&ndlc->t2_timer);
+	/* Neither the timers nor a final close can queue a surviving job. */
+	timer_shutdown_sync(&ndlc->t1_timer);
+	timer_shutdown_sync(&ndlc->t2_timer);
+	disable_work_sync(&ndlc->sm_work);
 	ndlc->t2_active = false;
 	ndlc->t1_active = false;
-	/* cancel work */
-	cancel_work_sync(&ndlc->sm_work);
 
 	st_nci_remove(ndlc->ndev);
 
 	skb_queue_purge(&ndlc->rcv_q);
 	skb_queue_purge(&ndlc->send_q);
+	skb_queue_purge(&ndlc->ack_pending_q);
 }
 EXPORT_SYMBOL(ndlc_remove);
