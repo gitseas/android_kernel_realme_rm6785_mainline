@@ -540,6 +540,9 @@
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
 	vusb33-supply = <&mt6359_vusb_ldo_reg>;
+	/* Vendor 4.19 DTS omits SSUSB syscon wakeup (avoids spurious r12=0x8000). */
+	/delete-property/ wakeup-source;
+	/delete-property/ mediatek,syscon-wakeup;
 
 	port {
 		mtu3_hs0_role_sw: endpoint {

@@ -39,6 +39,7 @@ struct mtk_sh {
 	unsigned long first_seen[BITS_TO_LONGS(MTK_SH_TYPE_MAX)];
 	struct dentry *debugfs;
 	bool stock_nanohub;
+	bool als_suspend_paused;
 	struct completion config_reply;
 	s8 config_error;
 	struct completion chre_reply;

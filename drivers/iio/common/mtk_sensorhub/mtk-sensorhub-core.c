@@ -556,12 +556,57 @@ static const struct of_device_id mtk_sh_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_sh_of_match);
 
+static int mtk_sh_suspend(struct device *dev)
+{
+	struct mtk_sh *sh = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (!sh || !sh->stock_nanohub)
+		return 0;
+
+	for (i = 0; i < sh->num_sensors; i++) {
+		struct mtk_sh_sensor *sensor = &sh->sensors[i];
+
+		if (sensor->type == MTK_SH_TYPE_LIGHT && sensor->enabled) {
+			if (!nashc_sensorhub_configure(sh, MTK_SH_TYPE_LIGHT,
+						       false, 0))
+				sh->als_suspend_paused = true;
+			break;
+		}
+	}
+	return 0;
+}
+
+static int mtk_sh_resume(struct device *dev)
+{
+	struct mtk_sh *sh = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (!sh || !sh->als_suspend_paused)
+		return 0;
+
+	sh->als_suspend_paused = false;
+	for (i = 0; i < sh->num_sensors; i++) {
+		struct mtk_sh_sensor *sensor = &sh->sensors[i];
+
+		if (sensor->type == MTK_SH_TYPE_LIGHT) {
+			nashc_sensorhub_configure(sh, MTK_SH_TYPE_LIGHT, true,
+						  sensor->rate_hz * 1024);
+			break;
+		}
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_sh_pm_ops, mtk_sh_suspend, mtk_sh_resume);
+
 static struct platform_driver mtk_sh_driver = {
 	.probe = mtk_sh_probe,
 	.driver = {
 		.name = "mtk6785-sensorhub",
 		.of_match_table = mtk_sh_of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.pm = pm_sleep_ptr(&mtk_sh_pm_ops),
 	},
 };
 module_platform_driver(mtk_sh_driver);

@@ -234,8 +234,7 @@ void suspend_set_ops(const struct platform_suspend_ops *ops)
 	}
 	if (valid_state(PM_SUSPEND_MEM)) {
 		mem_sleep_states[PM_SUSPEND_MEM] = mem_sleep_labels[PM_SUSPEND_MEM];
-		if (mem_sleep_default >= PM_SUSPEND_MEM &&
-		    !of_machine_is_compatible("realme,rm6785"))
+		if (mem_sleep_default >= PM_SUSPEND_MEM)
 			mem_sleep_current = PM_SUSPEND_MEM;
 	}
 
@@ -638,7 +637,7 @@ static int enter_state(suspend_state_t state)
 static bool rm6785_allow_suspend = true;
 core_param(rm6785_allow_suspend, rm6785_allow_suspend, bool, 0644);
 
-static bool rm6785_allow_deep;
+static bool rm6785_allow_deep = true;
 core_param(rm6785_allow_deep, rm6785_allow_deep, bool, 0644);
 
 int pm_suspend(suspend_state_t state)
@@ -646,9 +645,9 @@ int pm_suspend(suspend_state_t state)
 	int error;
 
 	/*
-	 * RM6785: s2idle is validated and reliable. Block raw PSCI
-	 * SYSTEM_SUSPEND (deep) until vendor SPM_ARGS_SUSPEND / wake_src /
-	 * PCM_WDT setup is ported, otherwise ATF hangs in SYSTEM_SUSPEND.
+	 * RM6785: vendor MTK_SUSPEND_MODE (0x01010005) deep sleep is validated
+	 * via mtk-spm-mt6785.c suspend_ops. Keep rm6785_allow_deep as a runtime
+	 * kill switch back to s2idle if needed.
 	 */
 	if (of_machine_is_compatible("realme,rm6785")) {
 		if (!rm6785_allow_suspend) {

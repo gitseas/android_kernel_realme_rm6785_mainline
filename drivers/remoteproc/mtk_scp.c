@@ -4229,8 +4229,26 @@ static int __maybe_unused scp_resume(struct device *dev)
 	return 0;
 }
 
+static int __maybe_unused scp_suspend_noirq(struct device *dev)
+{
+	struct mtk_scp *scp = dev_get_drvdata(dev);
+	void __iomem *cfg;
+
+	if (!scp || !scp->data || !scp->data->scp_mtk_image || !scp->cluster)
+		return 0;
+
+	cfg = scp->cluster->reg_base;
+	if (!cfg)
+		return 0;
+
+	/* Clear stale SCP2SPM wakeup before MTK_SUSPEND_MODE deep sleep. */
+	writel(0xff, cfg + MT6785_SCP_TO_SPM_REG);
+	return 0;
+}
+
 static const struct dev_pm_ops scp_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(scp_suspend, scp_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(scp_suspend_noirq, NULL)
 };
 
 static struct platform_driver mtk_scp_driver = {

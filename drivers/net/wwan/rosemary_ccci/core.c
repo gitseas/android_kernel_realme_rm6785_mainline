@@ -2562,8 +2562,19 @@ static int rosemary_ccci_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(rosemary_ccci_pm_ops, rosemary_ccci_suspend,
-				rosemary_ccci_resume);
+static int rosemary_ccci_suspend_noirq(struct device *dev)
+{
+	struct ccci_md *md = dev_get_drvdata(dev);
+
+	if (md)
+		ccci_dpmaif_suspend_noirq(md);
+	return 0;
+}
+
+static const struct dev_pm_ops rosemary_ccci_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(rosemary_ccci_suspend, rosemary_ccci_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(rosemary_ccci_suspend_noirq, NULL)
+};
 
 static struct platform_driver rosemary_ccci_driver = {
 	.probe = rosemary_ccci_probe,

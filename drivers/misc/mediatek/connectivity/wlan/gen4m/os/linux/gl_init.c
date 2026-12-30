@@ -88,6 +88,7 @@
 #endif
 #include "gl_vendor.h"
 #include "gl_hook_api.h"
+#include <linux/suspend.h>
 #if CFG_MTK_MCIF_WIFI_SUPPORT
 #include "mddp.h"
 #endif
@@ -3194,6 +3195,54 @@ static void wlan_late_resume(struct early_suspend *h)
 }
 #endif
 
+static bool g_fgPmNbRegistered;
+static bool g_fgPmSuspendSet;
+
+static int wlan_pm_suspend_notifier(struct notifier_block *nb,
+				    unsigned long action, void *data)
+{
+	struct GLUE_INFO *prGlueInfo;
+
+	if (!gPrDev)
+		return NOTIFY_DONE;
+
+	prGlueInfo = *((struct GLUE_INFO **)netdev_priv(gPrDev));
+	if (!prGlueInfo || !prGlueInfo->prAdapter)
+		return NOTIFY_DONE;
+
+	if (kalIsHalted() || kalIsResetting())
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (!prGlueInfo->fgIsInSuspendMode) {
+			prGlueInfo->fgIsInSuspendMode = TRUE;
+			g_fgPmSuspendSet = TRUE;
+			wlanSetSuspendMode(prGlueInfo, TRUE);
+			p2pSetSuspendMode(prGlueInfo, TRUE);
+		}
+		break;
+	case PM_POST_SUSPEND:
+		if (g_fgPmSuspendSet) {
+			g_fgPmSuspendSet = FALSE;
+			if (prGlueInfo->fgIsInSuspendMode) {
+				prGlueInfo->fgIsInSuspendMode = FALSE;
+				wlanSetSuspendMode(prGlueInfo, FALSE);
+				p2pSetSuspendMode(prGlueInfo, FALSE);
+			}
+		}
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block g_wlan_pm_nb = {
+	.notifier_call = wlan_pm_suspend_notifier,
+};
+
 #if (CFG_MTK_ANDROID_WMT || WLAN_INCLUDE_PROC)
 
 void reset_p2p_mode(struct GLUE_INFO *prGlueInfo)
@@ -4286,6 +4335,10 @@ static void wlanOnPostNetRegister(void)
 	glRegisterEarlySuspend(&wlan_early_suspend_desc,
 			       wlan_early_suspend, wlan_late_resume);
 #endif
+	if (!g_fgPmNbRegistered) {
+		if (!register_pm_notifier(&g_wlan_pm_nb))
+			g_fgPmNbRegistered = TRUE;
+	}
 	/* 4 <5> Register Notifier callback */
 	wlanRegisterInetAddrNotifier();
 }
@@ -4558,6 +4611,12 @@ static int32_t wlanOffAtReset(void)
 	wlanOffStopWlanThreads(prGlueInfo);
 
 	wlanAdapterStop(prAdapter, TRUE);
+
+	if (g_fgPmNbRegistered) {
+		unregister_pm_notifier(&g_wlan_pm_nb);
+		g_fgPmNbRegistered = FALSE;
+		g_fgPmSuspendSet = FALSE;
+	}
 
 	/* 4 <x> Stopping handling interrupt and free IRQ */
 	glBusFreeIrq(prDev, prGlueInfo);
@@ -5276,6 +5335,12 @@ static void wlanRemove(void)
 	HAL_LP_OWN_SET(prAdapter, &fgResult);
 	DBGLOG(INIT, INFO, "HAL_LP_OWN_SET(%d)\n",
 	       (uint32_t) fgResult);
+
+	if (g_fgPmNbRegistered) {
+		unregister_pm_notifier(&g_wlan_pm_nb);
+		g_fgPmNbRegistered = FALSE;
+		g_fgPmSuspendSet = FALSE;
+	}
 
 	/* 4 <x> Stopping handling interrupt and free IRQ */
 	glBusFreeIrq(prDev, prGlueInfo);
