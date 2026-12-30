@@ -341,6 +341,10 @@ void mtu3_ep_stall_set(struct mtu3_ep *mep, bool set)
 
 void mtu3_dev_on_off(struct mtu3 *mtu, int is_on)
 {
+	if (is_on && mtu->is_active)
+		mtu3_writel(mtu->mac_base, U3D_LV1IESR,
+			    BMU_INTR | QMU_INTR | MAC3_INTR | MAC2_INTR | EP_CTRL_INTR);
+
 	if (mtu->u3_capable && mtu->speed >= USB_SPEED_SUPER)
 		mtu3_ss_func_set(mtu, is_on);
 	else
@@ -717,17 +721,24 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	mtu3_dbg_trace(mtu->dev, "link speed %s",
 		       usb_speed_string(udev_speed));
 
-	mtu->g.speed = udev_speed;
-	mtu->g.ep0->maxpacket = maxpkt;
-	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
-	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+	{
+		bool was_connected = mtu->connected;
 
-	if (udev_speed == USB_SPEED_UNKNOWN) {
-		mtu3_gadget_disconnect(mtu);
-		pm_runtime_put(mtu->dev);
-	} else {
-		pm_runtime_get(mtu->dev);
-		mtu3_ep0_setup(mtu);
+		mtu->g.speed = udev_speed;
+		mtu->g.ep0->maxpacket = maxpkt;
+		mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+		mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+
+		if (udev_speed == USB_SPEED_UNKNOWN) {
+			if (was_connected) {
+				mtu3_gadget_disconnect(mtu);
+				pm_runtime_put(mtu->dev);
+			}
+		} else {
+			if (!was_connected)
+				pm_runtime_get(mtu->dev);
+			mtu3_ep0_setup(mtu);
+		}
 	}
 
 	return IRQ_HANDLED;
@@ -790,13 +801,45 @@ static irqreturn_t mtu3_u2_common_isr(struct mtu3 *mtu)
 static irqreturn_t mtu3_irq(int irq, void *data)
 {
 	struct mtu3 *mtu = (struct mtu3 *)data;
-	u32 level1;
+	void __iomem *mbase = mtu->mac_base;
+	u32 raw_lv1, lv1ier, level1;
+	irqreturn_t ret = IRQ_HANDLED;
 
 	spin_lock_bh(&mtu->lock);
 
 	/* U3D_LV1ISR is RU */
-	level1 = mtu3_readl(mtu->mac_base, U3D_LV1ISR);
-	level1 &= mtu3_readl(mtu->mac_base, U3D_LV1IER);
+	raw_lv1 = mtu3_readl(mbase, U3D_LV1ISR);
+	lv1ier = mtu3_readl(mbase, U3D_LV1IER);
+	level1 = raw_lv1 & lv1ier;
+
+	if (unlikely(!level1)) {
+		dev_warn_ratelimited(mtu->dev,
+				     "mtu3_irq: empty level1 raw=%#x ier=%#x soft=%d conn=%d act=%d\n",
+				     raw_lv1, lv1ier, mtu->softconnect,
+				     mtu->connected, mtu->is_active);
+		ret = IRQ_NONE;
+		goto done;
+	}
+
+	if (unlikely(!mtu->softconnect) && (level1 & MAC2_INTR)) {
+		u32 u2comm = mtu3_readl(mbase, U3D_COMMON_USB_INTR);
+
+		u2comm &= mtu3_readl(mbase, U3D_COMMON_USB_INTR_ENABLE);
+		mtu3_writel(mbase, U3D_COMMON_USB_INTR, u2comm);
+		dev_info_ratelimited(mtu->dev, "mtu3_irq !softconnect MAC2_INTR %#x\n",
+				     u2comm);
+		goto done;
+	}
+
+	if (unlikely(!mtu->softconnect) && (level1 & BMU_INTR)) {
+		u32 int_status = mtu3_readl(mbase, U3D_EPISR);
+
+		int_status &= mtu3_readl(mbase, U3D_EPIER);
+		mtu3_writel(mbase, U3D_EPISR, int_status);
+		dev_info_ratelimited(mtu->dev, "mtu3_irq !softconnect BMU_INTR %#x\n",
+				     int_status);
+		goto done;
+	}
 
 	if (level1 & EP_CTRL_INTR)
 		mtu3_link_isr(mtu);
@@ -813,9 +856,10 @@ static irqreturn_t mtu3_irq(int irq, void *data)
 	if (level1 & QMU_INTR)
 		mtu3_qmu_isr(mtu);
 
+done:
 	spin_unlock_bh(&mtu->lock);
 
-	return IRQ_HANDLED;
+	return ret;
 }
 
 static void mtu3_check_params(struct mtu3 *mtu)

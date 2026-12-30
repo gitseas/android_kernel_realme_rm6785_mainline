@@ -158,6 +158,7 @@ struct mtk_spi_compatible {
  */
 struct mtk_spi {
 	void __iomem *base;
+	int irq;
 	u32 state;
 	int pad_num;
 	u32 *pad_sel;
@@ -669,7 +670,7 @@ static int mtk_spi_fifo_transfer(struct spi_controller *host,
 	u32 reg_val;
 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
 
-	mdata->cur_transfer = xfer;
+	WRITE_ONCE(mdata->cur_transfer, xfer);
 	mdata->xfer_len = min(MTK_SPI_MAX_FIFO_SIZE, xfer->len);
 	mdata->num_xfered = 0;
 	mtk_spi_prepare_transfer(host, xfer->speed_hz);
@@ -702,7 +703,7 @@ static int mtk_spi_dma_transfer(struct spi_controller *host,
 	mdata->rx_sgl = NULL;
 	mdata->tx_sgl_len = 0;
 	mdata->rx_sgl_len = 0;
-	mdata->cur_transfer = xfer;
+	WRITE_ONCE(mdata->cur_transfer, xfer);
 	mdata->num_xfered = 0;
 
 	mtk_spi_prepare_transfer(host, xfer->speed_hz);
@@ -789,12 +790,42 @@ static int mtk_spi_setup(struct spi_device *spi)
 	return 0;
 }
 
+static void mtk_spi_handle_err(struct spi_controller *host,
+			       struct spi_message *msg)
+{
+	struct mtk_spi *mdata = spi_controller_get_devdata(host);
+	u32 cmd, st0, cfg0, cfg1;
+
+	disable_irq(mdata->irq);
+	cmd = readl(mdata->base + SPI_CMD_REG);
+	st0 = readl(mdata->base + SPI_STATUS0_REG);
+	cfg0 = readl(mdata->base + SPI_CFG0_REG);
+	cfg1 = readl(mdata->base + SPI_CFG1_REG);
+	dev_warn_ratelimited(&host->dev,
+			     "transfer err (%d): cmd=0x%08x st0=0x%08x cfg0=0x%08x cfg1=0x%08x state=%u xfer=%p\n",
+			     msg->status, cmd, st0, cfg0, cfg1,
+			     mdata->state, READ_ONCE(mdata->cur_transfer));
+	WRITE_ONCE(mdata->cur_transfer, NULL);
+	mdata->tx_sgl = NULL;
+	mdata->rx_sgl = NULL;
+	mdata->tx_sgl_len = 0;
+	mdata->rx_sgl_len = 0;
+	mdata->state = MTK_SPI_IDLE;
+	mtk_spi_reset(mdata);
+	/* Clear any latched interrupt status after resetting the controller. */
+	readl(mdata->base + SPI_STATUS0_REG);
+	enable_irq(mdata->irq);
+}
+
 static irqreturn_t mtk_spi_interrupt_thread(int irq, void *dev_id)
 {
 	u32 cmd, reg_val, cnt, remainder, len;
 	struct spi_controller *host = dev_id;
 	struct mtk_spi *mdata = spi_controller_get_devdata(host);
-	struct spi_transfer *xfer = mdata->cur_transfer;
+	struct spi_transfer *xfer = READ_ONCE(mdata->cur_transfer);
+
+	if (!xfer)
+		return IRQ_HANDLED;
 
 	if (!host->can_dma(host, NULL, xfer)) {
 		if (xfer->rx_buf) {
@@ -812,6 +843,7 @@ static irqreturn_t mtk_spi_interrupt_thread(int irq, void *dev_id)
 
 		mdata->num_xfered += mdata->xfer_len;
 		if (mdata->num_xfered == xfer->len) {
+			WRITE_ONCE(mdata->cur_transfer, NULL);
 			spi_finalize_current_transfer(host);
 			return IRQ_HANDLED;
 		}
@@ -867,6 +899,7 @@ static irqreturn_t mtk_spi_interrupt_thread(int irq, void *dev_id)
 		cmd &= ~SPI_CMD_RX_DMA;
 		writel(cmd, mdata->base + SPI_CMD_REG);
 
+		WRITE_ONCE(mdata->cur_transfer, NULL);
 		spi_finalize_current_transfer(host);
 		return IRQ_HANDLED;
 	}
@@ -1190,6 +1223,7 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	host->prepare_message = mtk_spi_prepare_message;
 	host->unprepare_message = mtk_spi_unprepare_message;
 	host->transfer_one = mtk_spi_transfer_one;
+	host->handle_err = mtk_spi_handle_err;
 	host->can_dma = mtk_spi_can_dma;
 	host->setup = mtk_spi_setup;
 	host->set_cs_timing = mtk_spi_set_hw_cs_timing;
@@ -1244,6 +1278,7 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	mdata->irq = irq;
 
 	if (!dev->dma_mask)
 		dev->dma_mask = &dev->coherent_dma_mask;

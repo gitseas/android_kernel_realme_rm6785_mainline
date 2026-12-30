@@ -496,6 +496,8 @@ static int mtu3_gadget_pullup(struct usb_gadget *gadget, int is_on)
 
 	pm_runtime_get_sync(mtu->dev);
 
+	disable_irq(mtu->irq);
+
 	/* we'd rather not pullup unless the device is active. */
 	spin_lock_irqsave(&mtu->lock, flags);
 
@@ -509,6 +511,9 @@ static int mtu3_gadget_pullup(struct usb_gadget *gadget, int is_on)
 	}
 
 	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	enable_irq(mtu->irq);
+
 	pm_runtime_put(mtu->dev);
 
 	return 0;

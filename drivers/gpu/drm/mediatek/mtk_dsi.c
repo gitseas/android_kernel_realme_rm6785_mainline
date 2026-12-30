@@ -109,6 +109,7 @@
 #define DSI_HSA_WC		0x50
 #define DSI_HBP_WC		0x54
 #define DSI_HFP_WC		0x58
+#define DSI_BLLP_WC		0x5c
 #define HFP_HS_VB_PS_WC		GENMASK(30, 16)
 #define HFP_HS_EN			BIT(31)
 
@@ -142,6 +143,9 @@
  */
 #define DSI_MEM_CONTI		0x90
 #define RWMEM_CONTI		0x3c
+
+#define DSI_CPHY_CON0		0x120
+#define DSI_CPHY_CON0_MT6785_VAL	0x012c0003
 
 #define DSI_VM_CMD_CON		0x130	/* the mt8183 and mt6785 offset */
 #define DSI_STATE_DBG0		0x148	/* 0x148..0x168: engine state read-backs */
@@ -285,6 +289,7 @@ struct mtk_dsi {
 	struct mtk_phy_timing phy_timing;
 	bool enabled;
 	bool lanes_ready;
+	bool cphy;
 	/* Protected by lock. The bridge and DDP each hold at most one vote. */
 	bool bridge_powered;
 	bool ddp_powered;
@@ -326,11 +331,67 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
 	writel((temp & ~mask) | (data & mask), dsi->regs + offset);
 }
 
+static void mtk_dsi_cphy_timconfig(struct mtk_dsi *dsi)
+{
+	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
+	u32 pll_clock = data_rate_mhz / 2;
+	u32 ui = 1000 / data_rate_mhz + 1;
+	u32 cycle_time = 8000 / data_rate_mhz + 1;
+	u32 hs_trail = 32;
+	u32 hs_zero = 48;
+	u32 hs_prpr = (pll_clock * 101) / 7000 + 1;
+	u32 lpx = (pll_clock * 2 * 75) / 7000 + 1;
+	u32 ta_go = 4 * lpx;
+	u32 ta_sure = (3 * lpx) / 2;
+	u32 ta_get = 5 * lpx;
+	u32 da_hs_exit = (pll_clock * 225) / 7000 + 1;
+	u32 clk_trail = max_t(u32, 2, 0x60 / cycle_time + 1);
+	u32 clk_zero = 0x190 / cycle_time;
+	u32 clk_hs_prpr = max_t(u32, 1, 0x40 / cycle_time);
+	u32 clk_hs_exit = 2 * lpx;
+	u32 clk_hs_post = (0x60 + 0x34 * ui) / cycle_time;
+	struct mtk_phy_timing *timing = &dsi->phy_timing;
+
+	timing->lpx = lpx;
+	timing->da_hs_prepare = hs_prpr;
+	timing->da_hs_zero = hs_zero;
+	timing->da_hs_trail = hs_trail;
+	timing->ta_go = ta_go;
+	timing->ta_sure = ta_sure;
+	timing->ta_get = ta_get;
+	timing->da_hs_exit = da_hs_exit;
+	timing->clk_hs_trail = clk_trail;
+	timing->clk_hs_zero = clk_zero;
+	timing->clk_hs_prepare = clk_hs_prpr;
+	timing->clk_hs_post = clk_hs_post;
+	timing->clk_hs_exit = clk_hs_exit;
+
+	writel(FIELD_PREP(LPX, lpx) | FIELD_PREP(HS_PREP, hs_prpr) |
+	       FIELD_PREP(HS_ZERO, hs_zero) | FIELD_PREP(HS_TRAIL, hs_trail),
+	       dsi->regs + DSI_PHY_TIMECON0);
+	writel(FIELD_PREP(TA_GO, ta_go) | FIELD_PREP(TA_SURE, ta_sure) |
+	       FIELD_PREP(TA_GET, ta_get) | FIELD_PREP(DA_HS_EXIT, da_hs_exit),
+	       dsi->regs + DSI_PHY_TIMECON1);
+	writel(FIELD_PREP(DA_HS_SYNC, 6) | FIELD_PREP(CLK_ZERO, clk_zero) |
+	       FIELD_PREP(CLK_TRAIL, clk_trail),
+	       dsi->regs + DSI_PHY_TIMECON2);
+	writel(FIELD_PREP(CLK_HS_PREP, clk_hs_prpr) |
+	       FIELD_PREP(CLK_HS_POST, clk_hs_post) |
+	       FIELD_PREP(CLK_HS_EXIT, clk_hs_exit),
+	       dsi->regs + DSI_PHY_TIMECON3);
+	writel(DSI_CPHY_CON0_MT6785_VAL, dsi->regs + DSI_CPHY_CON0);
+}
+
 static void mtk_dsi_phy_timconfig(struct mtk_dsi *dsi)
 {
 	u32 timcon0, timcon1, timcon2, timcon3;
 	u32 data_rate_mhz = DIV_ROUND_UP(dsi->data_rate, HZ_PER_MHZ);
 	struct mtk_phy_timing *timing = &dsi->phy_timing;
+
+	if (dsi->cphy) {
+		mtk_dsi_cphy_timconfig(dsi);
+		return;
+	}
 
 	timing->lpx = (60 * data_rate_mhz / (8 * 1000)) + 1;
 	timing->da_hs_prepare = (80 * data_rate_mhz + 4 * 1000) / 8000;
@@ -482,7 +543,7 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
 
 	regval = FIELD_PREP(LANE_NUM, tmp_reg);
 
-	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+	if (dsi->cphy || (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS))
 		regval |= HSTX_CKLP_EN;
 
 	if (dsi->mode_flags & MIPI_DSI_MODE_NO_EOT_PACKET)
@@ -679,6 +740,46 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
 	writel(horizontal_frontporch_byte, dsi->regs + DSI_HFP_WC);
 }
 
+static void mtk_dsi_config_vdo_timing_cphy(struct mtk_dsi *dsi)
+{
+	struct mtk_phy_timing *t = &dsi->phy_timing;
+	struct videomode *vm = &dsi->vm;
+	u32 bpp = dsi->format == MIPI_DSI_FMT_RGB565 ? 2 : 3;
+	u32 lanes = dsi->lanes;
+	u32 data_phy_cycle = t->da_hs_prepare + t->da_hs_zero +
+			     t->da_hs_exit + t->lpx + 5;
+	u32 hsa, hbp, hfp, min_hfp, mid_hfp;
+
+	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE) {
+		if (vm->hsync_len * bpp < 10 * lanes + 31)
+			hsa = 4;
+		else
+			hsa = ALIGN(vm->hsync_len * bpp - 10 * lanes - 26, 2);
+
+		if (vm->hback_porch * bpp < 12 * lanes + 31)
+			hbp = 4;
+		else
+			hbp = ALIGN(vm->hback_porch * bpp - 12 * lanes - 26, 2);
+	} else {
+		hsa = ALIGN(vm->hsync_len * bpp - 4, 4);
+		hbp = ALIGN((vm->hback_porch + vm->hsync_len) * bpp - 10, 4);
+	}
+
+	min_hfp = 8 * lanes + 28 + 2 * data_phy_cycle * lanes;
+	mid_hfp = ALIGN(2 * (t->da_hs_trail + 1) * lanes - 6 * lanes - 12, 2);
+	if (vm->hfront_porch * bpp < min_hfp + 9)
+		hfp = 8;
+	else if (vm->hfront_porch * bpp < min_hfp + mid_hfp)
+		hfp = mid_hfp;
+	else
+		hfp = ALIGN(vm->hfront_porch * bpp - min_hfp, 2);
+
+	writel(hsa, dsi->regs + DSI_HSA_WC);
+	writel(hbp, dsi->regs + DSI_HBP_WC);
+	writel(hfp, dsi->regs + DSI_HFP_WC);
+	writel(ALIGN(lanes * 16, 4), dsi->regs + DSI_BLLP_WC);
+}
+
 static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 {
 	struct videomode *vm = &dsi->vm;
@@ -692,7 +793,9 @@ static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
 		writel(FIELD_PREP(DSI_HEIGHT, vm->vactive) |
 			FIELD_PREP(DSI_WIDTH, vm->hactive), dsi->regs + DSI_SIZE_CON);
 
-	if (dsi->driver_data->support_per_frame_lp)
+	if (dsi->cphy)
+		mtk_dsi_config_vdo_timing_cphy(dsi);
+	else if (dsi->driver_data->support_per_frame_lp)
 		mtk_dsi_config_vdo_timing_per_frame_lp(dsi);
 	else
 		mtk_dsi_config_vdo_timing_per_line_lp(dsi);
@@ -1042,8 +1145,13 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi, bool *powered)
 	}
 	bit_per_pixel = ret;
 
-	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
-					  dsi->lanes);
+	if (dsi->cphy)
+		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock *
+						  bit_per_pixel * 7,
+						  dsi->lanes * 16);
+	else
+		dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock *
+						  bit_per_pixel, dsi->lanes);
 
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
@@ -1226,8 +1334,12 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
 	if (bpp < 0)
 		return MODE_ERROR;
 
-	if (mode->clock * bpp / dsi->lanes > 1500000)
+	if (dsi->cphy) {
+		if ((u64)mode->clock * bpp * 7 / (dsi->lanes * 16) > 2500000)
+			return MODE_CLOCK_HIGH;
+	} else if (mode->clock * bpp / dsi->lanes > 1500000) {
 		return MODE_CLOCK_HIGH;
+	}
 
 	return MODE_OK;
 }
@@ -1815,6 +1927,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 		return PTR_ERR(dsi);
 
 	dsi->driver_data = of_device_get_match_data(dev);
+	dsi->cphy = of_property_read_bool(dev->of_node, "mediatek,cphy");
 
 	dsi->engine_clk = devm_clk_get(dev, "engine");
 	if (IS_ERR(dsi->engine_clk))

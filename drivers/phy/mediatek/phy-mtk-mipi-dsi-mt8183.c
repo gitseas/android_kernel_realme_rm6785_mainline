@@ -29,6 +29,11 @@
 #define MIPITX_PLL_CON4		0x003c
 #define RG_DSI_PLL_IBIAS		GENMASK(11, 10)
 
+#define MIPITX_PHY_SEL0		0x0040
+#define MIPITX_PHY_SEL1		0x0044
+#define MIPITX_PHY_SEL2		0x0048
+#define MIPITX_PHY_SEL3		0x004c
+
 #define MIPITX_D2P_RTCODE	0x0100
 #define MIPITX_D2_SW_CTL_EN	0x0144
 #define MIPITX_D0_SW_CTL_EN	0x0244
@@ -72,7 +77,19 @@ static int mtk_mipi_tx_pll_enable(struct clk_hw *hw)
 		return -EINVAL;
 	}
 
-	mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
+	if (mipi_tx->cphy) {
+		writel(0x4444236a, base + MIPITX_VOLTAGE_SEL);
+		writel(0x65432101, base + MIPITX_PHY_SEL0);
+		writel(0x24210987, base + MIPITX_PHY_SEL1);
+		writel(0x68543102, base + MIPITX_PHY_SEL2);
+		writel(0x00000007, base + MIPITX_PHY_SEL3);
+		writel(0x00ff12e0, base + MIPITX_PLL_CON4);
+		writel(0x3fff0088, base + MIPITX_LANE_CON);
+		udelay(30);
+		writel(0x3fff00c8, base + MIPITX_LANE_CON);
+	} else {
+		mtk_phy_clear_bits(base + MIPITX_PLL_CON4, RG_DSI_PLL_IBIAS);
+	}
 
 	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
 	mtk_phy_clear_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
@@ -162,6 +179,11 @@ static void mtk_mipi_tx_power_on_signal(struct phy *phy)
 	void __iomem *base = mipi_tx->regs;
 
 	/* BG_LPF_EN / BG_CORE_EN */
+	if (mipi_tx->cphy) {
+		writel(0x3fff00c8, base + MIPITX_LANE_CON);
+		return;
+	}
+
 	writel(RG_DSI_PAD_TIEL_SEL | RG_DSI_BG_CORE_EN, base + MIPITX_LANE_CON);
 	usleep_range(30, 100);
 	writel(RG_DSI_BG_CORE_EN | RG_DSI_BG_LPF_EN, base + MIPITX_LANE_CON);
@@ -185,6 +207,12 @@ static void mtk_mipi_tx_power_off_signal(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
 	void __iomem *base = mipi_tx->regs;
+
+	if (mipi_tx->cphy) {
+		writel(0x3fff0080, base + MIPITX_LANE_CON);
+		writel(0x3fff0000, base + MIPITX_LANE_CON);
+		return;
+	}
 
 	/* Switch ON each Lane */
 	mtk_phy_set_bits(base + MIPITX_D0_SW_CTL_EN, DSI_SW_CTL_EN);

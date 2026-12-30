@@ -591,12 +591,50 @@ static const struct of_device_id mtk_sh_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_sh_of_match);
 
+static int mtk_sh_suspend(struct device *dev)
+{
+	struct mtk_sh *sh = dev_get_drvdata(dev);
+
+	if (!sh || !(sh->active_mask & BIT(MTK_SH_TYPE_LIGHT)))
+		return 0;
+
+	if (!mtk_sh_chre_config(sh, MTK_SH_TYPE_LIGHT, false, 0, 0))
+		sh->als_suspend_paused = true;
+	return 0;
+}
+
+static int mtk_sh_resume(struct device *dev)
+{
+	struct mtk_sh *sh = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (!sh || !sh->als_suspend_paused)
+		return 0;
+
+	sh->als_suspend_paused = false;
+	for (i = 0; i < sh->num_sensors; i++) {
+		if (sh->sensors[i].type == MTK_SH_TYPE_LIGHT) {
+			u64 period_ns = sh->sensors[i].rate_uhz ?
+				div64_u64(1000000000000000ULL,
+					  sh->sensors[i].rate_uhz) :
+				200000000ULL;
+			mtk_sh_chre_config(sh, MTK_SH_TYPE_LIGHT, true,
+					   period_ns, 0);
+			break;
+		}
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_sh_pm_ops, mtk_sh_suspend, mtk_sh_resume);
+
 static struct platform_driver mtk_sh_driver = {
 	.probe = mtk_sh_probe,
 	.remove = mtk_sh_remove,
 	.driver = {
 		.name = "mtk6785-sensorhub",
 		.of_match_table = mtk_sh_of_match,
+		.pm = pm_sleep_ptr(&mtk_sh_pm_ops),
 	},
 };
 module_platform_driver(mtk_sh_driver);

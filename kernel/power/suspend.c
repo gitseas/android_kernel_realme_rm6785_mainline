@@ -21,6 +21,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
@@ -637,9 +638,30 @@ static int enter_state(suspend_state_t state)
  * Check if the value of @state represents one of the supported states,
  * execute enter_state() and update system suspend statistics.
  */
+static bool rm6785_allow_suspend = true;
+core_param(rm6785_allow_suspend, rm6785_allow_suspend, bool, 0644);
+
+static bool rm6785_allow_deep = true;
+core_param(rm6785_allow_deep, rm6785_allow_deep, bool, 0644);
+
 int pm_suspend(suspend_state_t state)
 {
 	int error;
+
+	/*
+	 * RM6785: vendor MTK_SUSPEND_MODE (0x01010005) deep sleep is validated
+	 * via mtk-spm-mt6785.c suspend_ops. Keep rm6785_allow_deep as a runtime
+	 * kill switch back to s2idle if needed.
+	 */
+	if (of_machine_is_compatible("realme,rm6785")) {
+		if (!rm6785_allow_suspend) {
+			pr_warn_ratelimited("blocking suspend(%d) on RM6785 (set rm6785_allow_suspend=1)\n",
+					    state);
+			return -EBUSY;
+		}
+		if (state == PM_SUSPEND_MEM && !rm6785_allow_deep)
+			state = PM_SUSPEND_TO_IDLE;
+	}
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;

@@ -40,6 +40,7 @@ struct mtk_sh {
 	unsigned int chre_rx_len;
 	u32 chre_seq;
 	unsigned int active_mask;
+	bool als_suspend_paused;
 	void *iio_group;
 	struct mtk_sh_sensor *sensors;
 	unsigned int num_sensors;

@@ -1134,6 +1134,13 @@ config DRM_PANEL_SAMSUNG_S6E8AA5X01_AMS561RA01
 	  ~5.6 inch AMOLED display, and the controller is driven by the MIPI
 	  DSI protocol with 4 lanes.
 
+config DRM_PANEL_NOVATEK_NT36672C_RM6785
+	tristate "Novatek NT36672C RM6785 3-lane C-PHY panel"
+	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
+	help
+	  Brightness and display-off/on for the Realme RM6785 NT36672C panel
+	  using the 3-lane C-PHY video stream inherited from Little Kernel.
+
 config DRM_PANEL_SAMSUNG_S6E8FC0
 	tristate "Samsung S6E8FC0 DSI controller"
 	depends on OF

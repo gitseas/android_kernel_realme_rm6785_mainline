@@ -571,6 +571,7 @@ int rosemary_ccci_dpmaif_init(struct ccci_md *md);
 void rosemary_ccci_dpmaif_exit(struct ccci_md *md);
 int ccci_dpmaif_start(struct ccci_md *md);
 void ccci_dpmaif_stop(struct ccci_md *md);
+void ccci_dpmaif_suspend_noirq(struct ccci_md *md);
 
 /* core.c */
 void ccci_recv_control(struct ccci_md *md, const struct ccci_header *h,

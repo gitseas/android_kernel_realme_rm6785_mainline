@@ -29,6 +29,15 @@ config GOODIX_SIDE_FP
 	  To compile this driver as a module, choose M here: the module will be
 	  called goodix_fp.
 
+config OPLUS_FPC_FP
+	tristate "Oppo/Realme FPC1541 fingerprint IRQ/power driver (TEE-driven)"
+	depends on OF && GPIOLIB
+	help
+	  Say Y here for the FPC1541 fingerprint sensor on Oppo/Realme MT6785
+	  boards (such as RM6785 / Narzo 20 Pro). The sensor is driven by a
+	  Trustonic Kinibi TA over SPI0; this driver exposes /proc/fp_id and
+	  the /sys/bus/platform/devices/fpc_interrupt/ control nodes.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X

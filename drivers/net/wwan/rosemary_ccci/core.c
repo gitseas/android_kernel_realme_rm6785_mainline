@@ -2482,6 +2482,19 @@ static void rosemary_ccci_remove(struct platform_device *pdev)
 	ccci_ports_exit(md);
 }
 
+static int rosemary_ccci_suspend_noirq(struct device *dev)
+{
+	struct ccci_md *md = dev_get_drvdata(dev);
+
+	if (md)
+		ccci_dpmaif_suspend_noirq(md);
+	return 0;
+}
+
+static const struct dev_pm_ops rosemary_ccci_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(rosemary_ccci_suspend_noirq, NULL)
+};
+
 static struct platform_driver rosemary_ccci_driver = {
 	.probe = rosemary_ccci_probe,
 	.remove = rosemary_ccci_remove,
@@ -2490,6 +2503,7 @@ static struct platform_driver rosemary_ccci_driver = {
 		.name = "rosemary-ccci",
 		.dev_groups = ccci_groups,
 		.of_match_table = rosemary_ccci_of_match,
+		.pm = pm_sleep_ptr(&rosemary_ccci_pm_ops),
 	},
 };
 module_platform_driver(rosemary_ccci_driver);

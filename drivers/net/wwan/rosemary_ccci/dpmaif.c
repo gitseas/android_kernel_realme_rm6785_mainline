@@ -894,6 +894,25 @@ int ccci_dpmaif_start(struct ccci_md *md)
 	return 0;
 }
 
+void ccci_dpmaif_suspend_noirq(struct ccci_md *md)
+{
+	struct ccci_dpmaif *dp = md->dp;
+	u32 busy, ul, dl;
+
+	if (!dp || !dp->running)
+		return;
+
+	busy = readl(dp->pd + PD_AP_IP_BUSY);
+	if (busy) {
+		ul = readl(dp->pd + PD_AP_UL_L2TISAR0);
+		dl = readl(dp->pd + PD_AP_DL_L2TISAR0);
+		dev_info_ratelimited(dp->dev,
+				     "suspend_noirq: ip_busy=%#x ul_sta=%#x dl_sta=%#x\n",
+				     busy, ul, dl);
+		writel(busy, dp->pd + PD_AP_IP_BUSY);
+	}
+}
+
 void ccci_dpmaif_stop(struct ccci_md *md)
 {
 	struct ccci_dpmaif *dp = md->dp;
