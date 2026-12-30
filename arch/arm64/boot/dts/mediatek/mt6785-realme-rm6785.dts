@@ -363,8 +363,8 @@
 
 &gpu {
 	status = "okay";
-	vpu-supply = <&mt6359_vpu_buck_reg>;
-	vgpu-supply = <&mt6359_vgpu11_buck_reg>;
+	mali-supply = <&mt6359_vgpu11_buck_reg>;
+	sram-supply = <&mt6359_vpu_buck_reg>;
 };
 
 /* ---------------------------------------------------------------- storage */

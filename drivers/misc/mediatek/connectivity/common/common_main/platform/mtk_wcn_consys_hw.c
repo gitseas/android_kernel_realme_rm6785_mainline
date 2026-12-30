@@ -38,6 +38,7 @@
 */
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 
 #include "osal_typedef.h"
 #include "mtk_wcn_consys_hw.h"
@@ -477,6 +478,8 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
 	mutex_lock(&conn_pm_lock);
 	pm_runtime_get_noresume(&pdev->dev);
 	g_conn_boot_ref = true;
+	device_set_wakeup_capable(&pdev->dev, true);
+	device_set_wakeup_enable(&pdev->dev, true);
 	pm_runtime_enable(&pdev->dev);
 	mutex_unlock(&conn_pm_lock);
 
@@ -1054,10 +1057,18 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 		 */
 		mutex_lock(&conn_pm_lock);
 		if (g_pdev && g_conn_ref_held) {
+			device_set_wakeup_enable(&g_pdev->dev, false);
 			pm_runtime_put_sync(&g_pdev->dev);
 			g_conn_ref_held = false;
 		}
 		mutex_unlock(&conn_pm_lock);
+	} else if (g_pdev) {
+		/*
+		 * Keep MT6785_POWER_DOMAIN_CONN powered across system suspend
+		 * while connsys is active so genpd_sync_power_off() does not
+		 * kill live Wi-Fi/BT firmware during suspend_noirq.
+		 */
+		device_set_wakeup_enable(&g_pdev->dev, true);
 	}
 
 	WMT_PLAT_PR_DBG("CONSYS-HW-PWR-ON, finish(%d)\n", iRet);
@@ -1104,6 +1115,7 @@ INT32 mtk_wcn_consys_hw_pwr_off(UINT32 co_clock_type)
 	 */
 	mutex_lock(&conn_pm_lock);
 	if (g_pdev && g_conn_ref_held) {
+		device_set_wakeup_enable(&g_pdev->dev, false);
 		pm_runtime_put_sync(&g_pdev->dev);
 		g_conn_ref_held = false;
 	}
