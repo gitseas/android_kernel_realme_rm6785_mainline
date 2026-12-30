@@ -1107,6 +1107,11 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			dma_sync |= I2C_DMA_DIR_CHANGE;
 	}
 
+	if (i2c->chan0_base) {
+		writel(I2C_DMA_HARD_RST, i2c->pdmabase + OFFSET_RST);
+		writel(I2C_DMA_CLR_FLAG, i2c->pdmabase + OFFSET_RST);
+	}
+
 	/* Prepare buffer data to start transfer */
 	if (i2c->op == I2C_MASTER_RD) {
 		writel(I2C_DMA_INT_FLAG_NONE, i2c->pdmabase + OFFSET_INT_FLAG);
@@ -1266,10 +1271,27 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	if (ret == 0) {
-		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
+		u16 st = mtk_i2c_readw(i2c, OFFSET_START);
+		u16 ist = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+		u16 dbg = mtk_i2c_readw(i2c, OFFSET_DEBUGSTAT);
+		u16 ch0_st = i2c->chan0_base ?
+			readw(i2c->chan0_base + i2c->dev_comp->regs[OFFSET_START]) : 0;
+
+		dev_err(i2c->dev,
+			"addr: %x timeout (op=%d len=%u txlen=%u start=0x%x ch0=0x%x ist=0x%x dbg=0x%x dma_en=0x%x dma_if=0x%x mdma=0x%x)\n",
+			msgs->addr, i2c->op, msgs->len,
+			mtk_i2c_readw(i2c, OFFSET_TRANSAC_LEN),
+			st, ch0_st, ist, dbg,
+			readl(i2c->pdmabase + OFFSET_EN),
+			readl(i2c->pdmabase + OFFSET_INT_FLAG),
+			i2c->dev_comp->regs == mt_i2c_regs_v2 ?
+				mtk_i2c_readw(i2c, OFFSET_MULTI_DMA) : 0);
 		i2c->arbit_wait = true;
 		i2c_dump_register(i2c);
 		mtk_i2c_init_hw(i2c);
+		if (i2c->chan0_base && (st & I2C_RESUME_ARBIT))
+			writew(I2C_RESUME_ARBIT, i2c->chan0_base +
+			       i2c->dev_comp->regs[OFFSET_START]);
 		return -ETIMEDOUT;
 	}
 
@@ -1277,6 +1299,10 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		i2c->arbit_wait = true;
 		dev_dbg(i2c->dev, "addr: %x, transfer ACK error\n", msgs->addr);
 		mtk_i2c_init_hw(i2c);
+		if (i2c->chan0_base &&
+		    (mtk_i2c_readw(i2c, OFFSET_START) & I2C_RESUME_ARBIT))
+			writew(I2C_RESUME_ARBIT, i2c->chan0_base +
+			       i2c->dev_comp->regs[OFFSET_START]);
 		return -ENXIO;
 	}
 
@@ -1312,6 +1338,15 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 		}
 	}
 
+	/*
+	 * On MT6785 multi-channel controllers, mtk_i2c_do_transfer() only maps
+	 * one msg into DMA per iteration; passing num>1 to OFFSET_TRANSAC_LEN
+	 * makes the controller stall forever waiting for the remaining bytes.
+	 * Run each non-WRRD message as a single TRANSAC_LEN=1 transfer.
+	 */
+	if (i2c->chan0_base && !write_then_read_en)
+		i2c->auto_restart = 0;
+
 	if (i2c->auto_restart && num >= 2 &&
 		i2c->speed_hz > I2C_MAX_FAST_MODE_PLUS_FREQ)
 		/* ignore the first restart irq after the master code,
@@ -1340,7 +1375,10 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 		}
 
 		/* always use DMA mode. */
-		ret = mtk_i2c_do_transfer(i2c, msgs, num, left_num);
+		if (i2c->chan0_base && !write_then_read_en)
+			ret = mtk_i2c_do_transfer(i2c, msgs, 1, 0);
+		else
+			ret = mtk_i2c_do_transfer(i2c, msgs, num, left_num);
 		if (ret < 0)
 			goto err_exit;
 

@@ -70,11 +70,11 @@ static inline void log_eol(u16 source, u32 cpuid)
 
 	if (log_ctx.prev_source)
 		/* TEE user-space */
-		dev_info(g_ctx.mcd, "%03x(%u)|%s\n", log_ctx.prev_source,
-			 cpuid, log_ctx.line);
+		dev_dbg(g_ctx.mcd, "%03x(%u)|%s\n", log_ctx.prev_source,
+			cpuid, log_ctx.line);
 	else
 		/* TEE kernel */
-		dev_info(g_ctx.mcd, "mtk(%u)|%s\n", cpuid, log_ctx.line);
+		dev_dbg(g_ctx.mcd, "mtk(%u)|%s\n", cpuid, log_ctx.line);
 	log_ctx.line[0] = '\0';
 	log_ctx.line_len = 0;
 }
@@ -177,8 +177,8 @@ int logging_init(phys_addr_t *buffer, u32 *size)
 
 	wake_up_process(log_ctx.thread);
 
-	/* Debugfs switch */
-	log_ctx.enabled = true;
+	/* Debugfs switch (default off to avoid flooding fbcon/dmesg) */
+	log_ctx.enabled = false;
 	debugfs_create_bool("swd_debug", 0600, g_ctx.debug_dir,
 			    &log_ctx.enabled);
 	return 0;
