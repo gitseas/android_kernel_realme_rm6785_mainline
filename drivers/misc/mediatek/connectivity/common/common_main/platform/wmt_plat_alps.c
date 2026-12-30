@@ -744,8 +744,8 @@ INT32 wmt_plat_eirq_ctrl(ENUM_PIN_ID id, ENUM_PIN_STATE state)
 				 * missing, so the next trial must show it without
 				 * raising the debug level. It happens once per sleep
 				 * handshake, a handful of times per boot. */
-				WMT_PLAT_PR_INFO("BGFInt armed (irq %u) for chip wake-up\n",
-						 g_bgf_irq_num);
+				WMT_PLAT_PR_DBG("BGFInt armed (irq %u) for chip wake-up\n",
+						g_bgf_irq_num);
 				/*
 				 * The configuration line lives at request time too, but
 				 * request time is early in the boot and trial 9's log
@@ -759,8 +759,8 @@ INT32 wmt_plat_eirq_ctrl(ENUM_PIN_ID id, ENUM_PIN_STATE state)
 					struct irq_data *d =
 						irq_get_irq_data(g_bgf_irq_num);
 
-					WMT_PLAT_PR_INFO("BGF irq %u: hwirq %lu, domain %s, "
-							 "effective trigger 0x%x\n",
+					WMT_PLAT_PR_DBG("BGF irq %u: hwirq %lu, domain %s, "
+							"effective trigger 0x%x\n",
 							 g_bgf_irq_num,
 							 d ? d->hwirq : 0UL,
 							 (d && d->domain && d->domain->name) ?

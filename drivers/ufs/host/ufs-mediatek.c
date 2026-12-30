@@ -209,7 +209,7 @@ static void ufs_mtk_crypto_enable(struct ufs_hba *hba)
 	arm_smccc_smc(MTK_SIP_KERNEL_HW_FDE_UFS_CTL_LEGACY,
 		      UFS_MTK_SIP_LEGACY_CRYPTO_RESUME, 0, 0, 0, 0, 0, 0, &res);
 	if (!res.a0) {
-		dev_info(hba->dev, "crypto enabled via legacy SiP call\n");
+		dev_info_once(hba->dev, "crypto enabled via legacy SiP call\n");
 		return;
 	}
 
