@@ -30,6 +30,7 @@
 #include <linux/of_irq.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -38,7 +39,8 @@
 extern struct fb_info *get_fb_info(unsigned int idx);
 extern void put_fb_info(struct fb_info *fb_info);
 #define bg_diag_log pr_info
-static inline bool bg_screen_is_on(void) { return true; }
+static atomic_t g_screen_on = ATOMIC_INIT(1);
+static inline bool bg_screen_is_on(void) { return atomic_read(&g_screen_on) != 0; }
 
 #define DISP_SESSION_DEVICE	"mtk_disp_mgr"
 #define DISP_NO_ION_FD		((int)(~0U >> 1))
@@ -626,6 +628,7 @@ void begonia_disp_set_screen(bool on)
 		return;
 
 	if (!on) {
+		atomic_set(&g_screen_on, 0);
 		if (d->rdma_regs) {
 			writel(0, d->rdma_regs + 0x000U); /* mask RDMA0 IRQs */
 			writel(0, d->rdma_regs + 0x004U); /* clear pending status */
@@ -634,6 +637,7 @@ void begonia_disp_set_screen(bool on)
 		bg_signal_vsync_fences(d, ktime_get());
 		wake_up_interruptible_all(&d->vsync_wq);
 	} else {
+		atomic_set(&g_screen_on, 1);
 		if (d->rdma_regs) {
 			writel(0, d->rdma_regs + 0x004U);
 			writel(BIT(1), d->rdma_regs + 0x000U); /* RDMA_FRAME_START */
@@ -1471,6 +1475,20 @@ static void __init bg_disp_map_lk_scanout(struct bg_disp_state *d)
 	pr_info("using mediatek-drm fb0 backend (1080x2400@90Hz)\n");
 }
 
+static int bg_disp_pm_notify(struct notifier_block *nb,
+			     unsigned long event, void *unused)
+{
+	if (event == PM_SUSPEND_PREPARE)
+		begonia_disp_set_screen(false);
+	else if (event == PM_POST_SUSPEND)
+		begonia_disp_set_screen(true);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block bg_disp_pm_nb = {
+	.notifier_call = bg_disp_pm_notify,
+};
+
 static int __init begonia_disp_init(void)
 {
 	struct bg_disp_state *d;
@@ -1512,6 +1530,7 @@ static int __init begonia_disp_init(void)
 
 	hrtimer_setup(&d->vsync_timer, bg_vsync_cb, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	hrtimer_start(&d->vsync_timer, ns_to_ktime(BG_DISP_VSYNC_NS), HRTIMER_MODE_REL);
+	register_pm_notifier(&bg_disp_pm_nb);
 
 	pr_info("registered /dev/%s (1080x2400@90Hz)\n", DISP_SESSION_DEVICE);
 	return 0;

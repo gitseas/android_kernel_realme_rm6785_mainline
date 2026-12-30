@@ -234,7 +234,8 @@ void suspend_set_ops(const struct platform_suspend_ops *ops)
 	}
 	if (valid_state(PM_SUSPEND_MEM)) {
 		mem_sleep_states[PM_SUSPEND_MEM] = mem_sleep_labels[PM_SUSPEND_MEM];
-		if (mem_sleep_default >= PM_SUSPEND_MEM)
+		if (mem_sleep_default >= PM_SUSPEND_MEM &&
+		    !of_machine_is_compatible("realme,rm6785"))
 			mem_sleep_current = PM_SUSPEND_MEM;
 	}
 
@@ -634,19 +635,29 @@ static int enter_state(suspend_state_t state)
  * Check if the value of @state represents one of the supported states,
  * execute enter_state() and update system suspend statistics.
  */
+static bool rm6785_allow_suspend = true;
+core_param(rm6785_allow_suspend, rm6785_allow_suspend, bool, 0644);
+
+static bool rm6785_allow_deep;
+core_param(rm6785_allow_deep, rm6785_allow_deep, bool, 0644);
+
 int pm_suspend(suspend_state_t state)
 {
 	int error;
 
 	/*
-	 * RM6785 7.3.4 bring-up: full deep suspend currently hangs the SoC
-	 * (see mtk-cpuhp-sip.c). Block suspend entry until CPU offlining /
-	 * wakeup sources are brought up.
+	 * RM6785: s2idle is validated and reliable. Block raw PSCI
+	 * SYSTEM_SUSPEND (deep) until vendor SPM_ARGS_SUSPEND / wake_src /
+	 * PCM_WDT setup is ported, otherwise ATF hangs in SYSTEM_SUSPEND.
 	 */
 	if (of_machine_is_compatible("realme,rm6785")) {
-		pr_warn_ratelimited("blocking suspend(%d) on RM6785 bring-up\n",
-				    state);
-		return -EBUSY;
+		if (!rm6785_allow_suspend) {
+			pr_warn_ratelimited("blocking suspend(%d) on RM6785 (set rm6785_allow_suspend=1)\n",
+					    state);
+			return -EBUSY;
+		}
+		if (state == PM_SUSPEND_MEM && !rm6785_allow_deep)
+			state = PM_SUSPEND_TO_IDLE;
 	}
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)

@@ -415,6 +415,7 @@
 		interrupt-names = "IRQB";
 		interrupt-controller;
 		#interrupt-cells = <1>;
+		wakeup-source;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&mt6360_irq_pins>;

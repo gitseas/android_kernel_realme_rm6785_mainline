@@ -84,8 +84,11 @@ struct nvt_ts_spi_data {
 	struct regulator_bulk_data regulators[2];
 	struct touchscreen_properties prop;
 	struct delayed_work init_work;
+	struct delayed_work resume_work;
 	const char *fw_name;
 	u8 *fwbuf;
+	u8 *fw_cache;
+	size_t fw_cache_size;
 	int irq;
 	int max_touches;
 	int retries;
@@ -93,6 +96,7 @@ struct nvt_ts_spi_data {
 	u8 fw_sub_ver;
 	u16 nvt_pid;
 	bool registered;
+	bool irq_disabled;
 };
 
 /* Match vendor 4.19 spi_read_write() + CTP_SPI_READ(). */
@@ -502,10 +506,8 @@ static int nvt_ts_point_data_checksum(const u8 *buf, u8 length)
 }
 
 static int nvt_upload_firmware(struct nvt_ts_spi_data *data,
-			       const struct firmware *fw)
+			       const u8 *fw_data, size_t fw_size, bool quiet)
 {
-	const u8 *fw_data = fw->data;
-	size_t fw_size = fw->size;
 	u8 point_data[NVT_POINT_DATA_LEN + 2] = { 0 };
 	u8 status = 0;
 	int ret;
@@ -534,7 +536,8 @@ static int nvt_upload_firmware(struct nvt_ts_spi_data *data,
 	nvt_boot_ready(data->spi);
 
 	ret = nvt_check_fw_reset_state(data->spi, NVT_RESET_STATE_INIT, &status);
-	dev_info(data->dev, "fw boot status=0x%02x ret=%d\n", status, ret);
+	if (!quiet || ret)
+		dev_info(data->dev, "fw boot status=0x%02x ret=%d\n", status, ret);
 	if (ret) {
 		nvt_log_bld_hw_crc(data);
 		return ret;
@@ -650,7 +653,15 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 		dev_warn(dev, "chip id mismatch (%d), attempting firmware upload\n",
 			 ret);
 
-	ret = nvt_upload_firmware(data, fw);
+	ret = nvt_upload_firmware(data, fw->data, fw->size, false);
+	if (!ret) {
+		data->fw_cache = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
+		if (data->fw_cache)
+			data->fw_cache_size = fw->size;
+		else
+			dev_warn(dev, "failed to cache fw for resume (%zu bytes)\n",
+				 fw->size);
+	}
 	release_firmware(fw);
 	if (ret) {
 		dev_err(dev, "firmware upload failed: %d\n", ret);
@@ -703,6 +714,8 @@ static void nvt_ts_spi_init_work(struct work_struct *work)
 	dev_info(dev, "NT36672C SPI touch ready (%dx%d, %d slots, fw=0x%02x pid=0x%04x)\n",
 		 width, height, data->max_touches, data->fw_ver, data->nvt_pid);
 }
+
+static void nvt_ts_spi_resume_work(struct work_struct *work);
 
 static int nvt_ts_spi_probe(struct spi_device *spi)
 {
@@ -762,6 +775,7 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 				     "failed to request reset GPIO\n");
 
 	INIT_DELAYED_WORK(&data->init_work, nvt_ts_spi_init_work);
+	INIT_DELAYED_WORK(&data->resume_work, nvt_ts_spi_resume_work);
 	dev_set_drvdata(dev, data);
 
 	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s, hz=%u)\n",
@@ -771,14 +785,73 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	return 0;
 }
 
+static void nvt_ts_spi_resume_work(struct work_struct *work)
+{
+	struct nvt_ts_spi_data *data =
+		container_of(work, struct nvt_ts_spi_data, resume_work.work);
+	int i, ret;
+
+	if (!data->registered)
+		return;
+
+	for (i = 0; i < data->max_touches; i++) {
+		input_mt_slot(data->input, i);
+		input_mt_report_slot_state(data->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(data->input);
+	input_sync(data->input);
+
+	if (data->fw_cache && data->fw_cache_size) {
+		ret = nvt_upload_firmware(data, data->fw_cache,
+					  data->fw_cache_size, true);
+		if (ret)
+			dev_err(data->dev, "resume fw upload failed: %d\n", ret);
+	} else {
+		nvt_set_page(data->spi, NVT_EVENT_BUF_ADDR);
+	}
+
+	if (data->irq_disabled) {
+		data->irq_disabled = false;
+		enable_irq(data->irq);
+	}
+}
+
 static void nvt_ts_spi_remove(struct spi_device *spi)
 {
 	struct nvt_ts_spi_data *data = dev_get_drvdata(&spi->dev);
 
 	cancel_delayed_work_sync(&data->init_work);
-	if (data->registered)
+	cancel_delayed_work_sync(&data->resume_work);
+	if (data->registered && !data->irq_disabled) {
 		disable_irq(data->irq);
+		data->irq_disabled = true;
+	}
 }
+
+static int nvt_ts_spi_suspend(struct device *dev)
+{
+	struct nvt_ts_spi_data *data = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&data->resume_work);
+	if (data->registered && !data->irq_disabled) {
+		disable_irq(data->irq);
+		synchronize_irq(data->irq);
+		data->irq_disabled = true;
+	}
+	return 0;
+}
+
+static int nvt_ts_spi_resume(struct device *dev)
+{
+	struct nvt_ts_spi_data *data = dev_get_drvdata(dev);
+
+	if (data->registered)
+		schedule_delayed_work(&data->resume_work, msecs_to_jiffies(150));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(nvt_ts_spi_pm_ops, nvt_ts_spi_suspend,
+				nvt_ts_spi_resume);
 
 static const struct of_device_id nvt_ts_spi_of_match[] = {
 	{ .compatible = "novatek,nt36672c-ts" },
@@ -796,6 +869,7 @@ static struct spi_driver nvt_ts_spi_driver = {
 	.driver = {
 		.name = "novatek-nvt-ts-spi",
 		.of_match_table = nvt_ts_spi_of_match,
+		.pm = pm_sleep_ptr(&nvt_ts_spi_pm_ops),
 	},
 	.probe = nvt_ts_spi_probe,
 	.remove = nvt_ts_spi_remove,
