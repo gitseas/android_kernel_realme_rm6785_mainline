@@ -300,6 +300,8 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
 
 static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
 {
+	struct scpsys *scpsys = pd->scpsys;
+
 	for (int i = 0; i < SPM_MAX_BUS_PROT_DATA; i++) {
 		const struct scpsys_bus_prot_data *bpd = &pd->data->bp_cfg[i];
 		int ret;
@@ -315,8 +317,17 @@ static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
 			ret = scpsys_bus_protect_clear(pd, bpd);
 		else
 			ret = scpsys_bus_protect_set(pd, bpd);
-		if (ret)
+		if (ret) {
+			struct regmap *sta_regmap = scpsys_bus_protect_get_sta_regmap(pd, bpd);
+			unsigned int val = 0;
+
+			regmap_read(sta_regmap, bpd->bus_prot_sta, &val);
+			dev_warn(scpsys->dev,
+				 "%s: bus_prot_enable step %d failed (%d) blk=%u sta=%#x val=%#x mask=%#x\n",
+				 pd->data->name, i, ret, bpd->bus_prot_sta_block,
+				 bpd->bus_prot_sta, val, bpd->bus_prot_sta_mask);
 			return ret;
+		}
 	}
 
 	return 0;
@@ -839,17 +850,26 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
 	int ret;
 
 	ret = scpsys_bus_protect_enable(pd, 0);
-	if (ret < 0)
+	if (ret < 0) {
+		scpsys_bus_protect_disable(pd, 0);
 		return ret;
+	}
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_SECURE_PWRSEQ)) {
 		ret = scpsys_modem_sec_power_on(false);
-		if (ret)
+		if (ret) {
+			scpsys_bus_protect_disable(pd, 0);
 			return ret;
+		}
 	} else if (!MTK_SCPD_CAPS(pd, MTK_SCPD_SIMPLE_PWRSEQ)) {
 		ret = scpsys_sram_disable(pd);
-		if (ret < 0)
+		if (ret < 0) {
+			dev_warn(scpsys->dev, "%s: sram_disable failed (%d)\n",
+				 pd->data->name, ret);
+			scpsys_sram_enable(pd);
+			scpsys_bus_protect_disable(pd, 0);
 			return ret;
+		}
 	}
 
 	/*
