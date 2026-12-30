@@ -24,6 +24,7 @@
 #include <linux/ratelimit.h>
 #include <linux/dma-mapping.h>
 #include <linux/irq.h>
+#include <linux/suspend.h>
 #include <uapi/linux/sched/types.h>
 
 /*#include <mach/eint.h>*/
@@ -336,7 +337,15 @@ int _btif_suspend(struct _mtk_btif_ *p_btif)
 			return E_BTIF_INTR;
 		if (!(p_btif->enable))
 			i_ret = 0;
-		else {
+		else if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+			/*
+			 * s2idle keeps AP peripherals and connsys powered.
+			 * Tearing down and re-initing BTIF DMA here breaks the
+			 * live STP link and causes WMT_SLEEP_EVT timeouts /
+			 * whole-chip resets after resume.
+			 */
+			i_ret = 0;
+		} else {
 			if (_btif_state_get(p_btif) == B_S_ON) {
 				BTIF_ERR_FUNC("BTIF in ON state, %s%s",
 					"there are data need to be send",
@@ -1434,7 +1443,7 @@ int _btif_rx_dma_setup(struct _mtk_btif_ *p_btif)
 		 * "Unbalanced enable for IRQ N" at kernel/irq/manage.c in every
 		 * power-on since the arming change.
 		 */
-		p_btif_irq->irq_flags |= IRQF_NO_AUTOEN;
+		p_btif_irq->irq_flags |= IRQF_NO_AUTOEN | IRQF_NO_SUSPEND;
 		_btif_irq_reg(p_btif_irq, btif_rx_dma_irq_handler, p_btif);
 		/*
 		 * Enable the Rx DMA interrupt. The vendor left this disabled with
@@ -1505,6 +1514,7 @@ int _btif_tx_dma_setup(struct _mtk_btif_ *p_btif)
 	} else {
 		hal_btif_tx_mode_ctrl(p_btif_info, BTIF_MODE_DMA);
 /*DMA Tx IRQ register*/
+		p_btif_irq->irq_flags |= IRQF_NO_SUSPEND;
 		_btif_irq_reg(p_btif_irq, btif_tx_dma_irq_handler, p_btif);
 #if 0
 /*disable DMA Tx IRQ*/
@@ -1950,7 +1960,8 @@ int btif_raise_wak_signal(struct _mtk_btif_ *p_btif)
 	struct _MTK_BTIF_INFO_STR_ *p_btif_info = p_btif->p_btif_info;
 
 	/* Ensure BTIF and APDMA clocks are enabled when waking from deep-idle (e.g. s2idle resume). */
-	btif_exit_dpidle(p_btif);
+	if (_btif_state_get(p_btif) != B_S_ON)
+		btif_exit_dpidle(p_btif);
 
 #if MTK_BTIF_ENABLE_CLK_REF_COUNTER
 	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE);
@@ -2111,7 +2122,7 @@ static int _btif_state_set(struct _mtk_btif_ *p_btif,
 	}
 	if ((state >= B_S_OFF) && (state < B_S_MAX)) {
 		if (ori_state == state) {
-			BTIF_INFO_FUNC("already in %s state\n", g_state[state]);
+			BTIF_DBG_FUNC("already in %s state\n", g_state[state]);
 			return i_ret;
 		}
 

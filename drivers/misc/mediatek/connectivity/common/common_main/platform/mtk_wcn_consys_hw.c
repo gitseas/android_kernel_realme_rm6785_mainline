@@ -37,6 +37,7 @@
 ********************************************************************************
 */
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 
 #include "osal_typedef.h"
 #include "mtk_wcn_consys_hw.h"
@@ -486,6 +487,8 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
 	 */
 	pm_runtime_get_noresume(&pdev->dev);
 	g_conn_boot_ref = true;
+	device_set_wakeup_capable(&pdev->dev, true);
+	device_set_wakeup_enable(&pdev->dev, true);
 	pm_runtime_enable(&pdev->dev);
 
 	atomic_set(&g_probe_called, 1);
@@ -1020,8 +1023,18 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 		 * failing power-on would leak a reference and keep CONN_TOP on
 		 * for the rest of the boot.
 		 */
-		if (g_pdev)
+		if (g_pdev) {
+			device_set_wakeup_enable(&g_pdev->dev, false);
 			pm_runtime_put_sync(&g_pdev->dev);
+		}
+	} else if (g_pdev) {
+		/*
+		 * Keep MT6785_POWER_DOMAIN_CONN powered across system suspend
+		 * while connsys is active, matching MTK_SCPD_ACTIVE_WAKEUP on
+		 * the conn domain so genpd_sync_power_off() does not kill live
+		 * Wi-Fi/BT firmware during suspend_noirq.
+		 */
+		device_set_wakeup_enable(&g_pdev->dev, true);
 	}
 
 	WMT_PLAT_PR_DBG("CONSYS-HW-PWR-ON, finish(%d)\n", iRet);
@@ -1066,8 +1079,10 @@ INT32 mtk_wcn_consys_hw_pwr_off(UINT32 co_clock_type)
 	 * (vendor mt6785.c:765). put_sync() rather than put() so the domain is
 	 * down before the caller returns and a following power-on starts cold.
 	 */
-	if (g_pdev)
+	if (g_pdev) {
+		device_set_wakeup_enable(&g_pdev->dev, false);
 		pm_runtime_put_sync(&g_pdev->dev);
+	}
 
 	WMT_PLAT_PR_DBG("CONSYS-HW-PWR-OFF, finish(%d)\n", iRet);
 	return iRet;

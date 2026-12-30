@@ -97,6 +97,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6785[] = {
 			MT6785_BUS_PROT_INFRA_WR_TOPAXI_1(BIT(10)),
 			MT6785_BUS_PROT_INFRA_WR_TOPAXI(BIT(14)),
 		},
+		.caps = MTK_SCPD_ACTIVE_WAKEUP,
 	},
 	[MT6785_POWER_DOMAIN_ISP] = {
 		.name = "isp",
