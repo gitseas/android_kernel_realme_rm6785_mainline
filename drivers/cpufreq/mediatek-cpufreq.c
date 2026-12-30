@@ -603,6 +603,8 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
 	policy->freq_table = freq_table;
 	policy->driver_data = info;
 	policy->clk = info->cpu_clk;
+	if (of_machine_is_compatible("mediatek,mt6785"))
+		policy->transition_delay_us = 10000;
 
 	return 0;
 }

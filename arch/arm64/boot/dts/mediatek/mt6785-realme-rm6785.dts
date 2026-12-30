@@ -332,6 +332,16 @@
 &cpu6 { proc-supply = <&mt6359_vproc1_buck_reg>; };
 &cpu7 { proc-supply = <&mt6359_vproc1_buck_reg>; };
 
+/*
+ * Raise CPU passive thermal trip from 65 C to 80 C so normal bursts/camera
+ * do not prematurely throttle policy6 to 1.3 GHz while keeping 117 C critical.
+ */
+&cpu_big0_alert { temperature = <80000>; };
+&cpu_big1_alert { temperature = <80000>; };
+&cpu_little0_alert { temperature = <80000>; };
+&cpu_little1_alert { temperature = <80000>; };
+&cpu_little2_alert { temperature = <80000>; };
+
 &mfg {
 	domain-supply = <&mt6359_vpu_buck_reg>;
 };
