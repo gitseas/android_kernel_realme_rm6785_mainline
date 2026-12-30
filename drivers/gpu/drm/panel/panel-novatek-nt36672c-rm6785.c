@@ -94,9 +94,11 @@ static const struct drm_display_mode nt36672c_mode_90 = {
 static int nt36672c_write_bctrl(struct mipi_dsi_device *dsi)
 {
 	const u8 ctrl = NT36672C_BCTRL_VAL;
+	ssize_t ret;
 
-	return mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
-				  &ctrl, sizeof(ctrl));
+	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+				 &ctrl, sizeof(ctrl));
+	return ret < 0 ? (int)ret : 0;
 }
 
 static int nt36672c_write_brightness(struct mipi_dsi_device *dsi, u16 level)
@@ -106,9 +108,11 @@ static int nt36672c_write_brightness(struct mipi_dsi_device *dsi, u16 level)
 		level & 0xff,
 		0x00,
 	};
+	ssize_t ret;
 
-	return mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
-				  buf, sizeof(buf));
+	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+				 buf, sizeof(buf));
+	return ret < 0 ? (int)ret : 0;
 }
 
 static void nt36672c_send_init_seq(struct mipi_dsi_multi_context *ctx)

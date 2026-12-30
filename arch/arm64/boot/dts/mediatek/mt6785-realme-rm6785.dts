@@ -863,9 +863,88 @@
 				 <PINMUX_GPIO71__FUNC_I2S3_BCK>;
 		};
 	};
+
+	aud_clk_mosi_off: aud-clk-mosi-off-pins {
+		pins-cmd0-dat {
+			pinmux = <PINMUX_GPIO189__FUNC_GPIO189>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO190__FUNC_GPIO190>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_clk_mosi_on: aud-clk-mosi-on-pins {
+		pins-cmd0-dat {
+			pinmux = <PINMUX_GPIO189__FUNC_AUD_CLK_MOSI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO190__FUNC_AUD_SYNC_MOSI>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_off: aud-dat-mosi-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO191__FUNC_GPIO191>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO192__FUNC_GPIO192>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_mosi_on: aud-dat-mosi-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO191__FUNC_AUD_DAT_MOSI0>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO192__FUNC_AUD_DAT_MOSI1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_off: aud-dat-miso-off-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_GPIO193>;
+			input-enable;
+			bias-pull-down;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_GPIO194>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_dat_miso_on: aud-dat-miso-on-pins {
+		pins-cmd1-dat {
+			pinmux = <PINMUX_GPIO193__FUNC_AUD_DAT_MISO0>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+		pins-cmd2-dat {
+			pinmux = <PINMUX_GPIO194__FUNC_AUD_DAT_MISO1>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
 };
 
 &mt6359codec {
+	mediatek,dmic-mode = <0>;
 	mediatek,mic-type-0 = <3>;
 	mediatek,mic-type-1 = <3>;
 	mediatek,mic-type-2 = <3>;
@@ -890,8 +969,17 @@
 		mediatek,topckgen = <&topckgen>;
 		power-domains = <&spm MT6785_POWER_DOMAIN_AUDIO>;
 		#sound-dai-cells = <0>;
-		pinctrl-names = "default";
+		pinctrl-names = "default",
+				"aud_clk_mosi_off", "aud_clk_mosi_on",
+				"aud_dat_mosi_off", "aud_dat_mosi_on",
+				"aud_dat_miso_off", "aud_dat_miso_on";
 		pinctrl-0 = <&aud_default_pins>;
+		pinctrl-1 = <&aud_clk_mosi_off>;
+		pinctrl-2 = <&aud_clk_mosi_on>;
+		pinctrl-3 = <&aud_dat_mosi_off>;
+		pinctrl-4 = <&aud_dat_mosi_on>;
+		pinctrl-5 = <&aud_dat_miso_off>;
+		pinctrl-6 = <&aud_dat_miso_on>;
 
 		clocks = <&audsys CLK_AUD_AFE>,
 			 <&audsys CLK_AUD_TML>,
@@ -961,7 +1049,8 @@
 		compatible = "mediatek,mt6785-mt6359-sound";
 		model = "mt6785-mt6359";
 		mediatek,platform = <&afe>;
-		aux-devs = <&spk_amp_58>, <&spk_amp_59>;
+		aux-devs = <&spk_amp_58>;
+		audio-routing = "Spk Amp", "LINEOUT L";
 	};
 
 	fpc_interrupt: fpc_interrupt {
@@ -992,11 +1081,13 @@
 		sound-name-prefix = "Spk";
 	};
 
+	/* RMX2161L1 (20682) only populates the single aw87359 PA at 0x58. */
 	spk_amp_59: amplifier@59 {
 		compatible = "awinic,aw87xxx";
 		reg = <0x59>;
 		awinic,pa-channel = <0>;
 		sound-name-prefix = "Spk2";
+		status = "disabled";
 	};
 };
 
