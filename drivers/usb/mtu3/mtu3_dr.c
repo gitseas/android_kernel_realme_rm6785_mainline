@@ -137,6 +137,23 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 
 	if (desired_role == USB_ROLE_NONE) {
+		if (!ssusb->is_host && mtu) {
+			unsigned long flags;
+			bool need_put = false;
+
+			spin_lock_irqsave(&mtu->lock, flags);
+			if (mtu->connected) {
+				mtu->connected = 0;
+				mtu->g.speed = USB_SPEED_UNKNOWN;
+				mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+				mtu3_gadget_disconnect(mtu);
+				need_put = true;
+			}
+			spin_unlock_irqrestore(&mtu->lock, flags);
+
+			if (need_put)
+				pm_runtime_put(mtu->dev);
+		}
 		/* the default mode is host as probe does */
 		desired_role = USB_ROLE_HOST;
 		if (otg_sx->default_role == USB_ROLE_DEVICE)

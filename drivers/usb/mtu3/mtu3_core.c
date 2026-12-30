@@ -717,17 +717,24 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	mtu3_dbg_trace(mtu->dev, "link speed %s",
 		       usb_speed_string(udev_speed));
 
-	mtu->g.speed = udev_speed;
-	mtu->g.ep0->maxpacket = maxpkt;
-	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
-	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+	{
+		bool was_connected = mtu->connected;
 
-	if (udev_speed == USB_SPEED_UNKNOWN) {
-		mtu3_gadget_disconnect(mtu);
-		pm_runtime_put(mtu->dev);
-	} else {
-		pm_runtime_get(mtu->dev);
-		mtu3_ep0_setup(mtu);
+		mtu->g.speed = udev_speed;
+		mtu->g.ep0->maxpacket = maxpkt;
+		mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+		mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+
+		if (udev_speed == USB_SPEED_UNKNOWN) {
+			if (was_connected) {
+				mtu3_gadget_disconnect(mtu);
+				pm_runtime_put(mtu->dev);
+			}
+		} else {
+			if (!was_connected)
+				pm_runtime_get(mtu->dev);
+			mtu3_ep0_setup(mtu);
+		}
 	}
 
 	return IRQ_HANDLED;
