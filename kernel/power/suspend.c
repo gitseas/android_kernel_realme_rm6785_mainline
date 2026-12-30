@@ -635,7 +635,7 @@ static int enter_state(suspend_state_t state)
  * Check if the value of @state represents one of the supported states,
  * execute enter_state() and update system suspend statistics.
  */
-static bool rm6785_allow_suspend = true;
+static bool rm6785_allow_suspend;
 core_param(rm6785_allow_suspend, rm6785_allow_suspend, bool, 0644);
 
 static bool rm6785_allow_deep;

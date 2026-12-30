@@ -36,9 +36,11 @@ struct nt36672c_rm6785 {
 	struct platform_device *led_pdev;
 	bool keep_boot_video;
 	bool resume_needed;
+	bool disp_blanked;
 };
 
 static struct nt36672c_rm6785 *g_rm6785_panel;
+extern void begonia_disp_set_screen(bool on);
 
 int rm6785_panel_set_bl_blank(bool blank);
 int rm6785_panel_set_bl_blank(bool blank)
@@ -363,12 +365,20 @@ static int nt36672c_rm6785_bl_update(struct backlight_device *bl)
 	}
 
 	if (backlight_is_blank(bl) || level == 0) {
+		if (!ctx->disp_blanked) {
+			ctx->disp_blanked = true;
+			begonia_disp_set_screen(false);
+		}
 		ret = nt36672c_write_bctrl(dsi);
 		if (ret < 0)
 			return ret;
 		return nt36672c_write_brightness(dsi, 0);
 	}
 
+	if (ctx->disp_blanked) {
+		ctx->disp_blanked = false;
+		begonia_disp_set_screen(true);
+	}
 	level = clamp_t(u16, level, NT36672C_MIN_BRIGHTNESS,
 			NT36672C_MAX_BRIGHTNESS);
 	return nt36672c_write_brightness(dsi, level);

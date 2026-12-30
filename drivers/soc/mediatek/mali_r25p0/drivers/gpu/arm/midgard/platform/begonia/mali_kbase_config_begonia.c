@@ -28,14 +28,27 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 
 static void pm_callback_power_off(struct kbase_device *kbdev)
 {
+	if (!bg_gpu_powered)
+		return;
 	rm6785_mfg_power_off();
+	bg_gpu_powered = false;
+}
+
+static void pm_callback_power_suspend(struct kbase_device *kbdev)
+{
+	pm_callback_power_off(kbdev);
+}
+
+static void pm_callback_power_resume(struct kbase_device *kbdev)
+{
+	pm_callback_power_on(kbdev);
 }
 
 struct kbase_pm_callback_conf pm_callbacks = {
 	.power_on_callback = pm_callback_power_on,
 	.power_off_callback = pm_callback_power_off,
-	.power_suspend_callback = NULL,
-	.power_resume_callback = NULL,
+	.power_suspend_callback = pm_callback_power_suspend,
+	.power_resume_callback = pm_callback_power_resume,
 };
 
 static struct kbase_platform_config begonia_platform_config;

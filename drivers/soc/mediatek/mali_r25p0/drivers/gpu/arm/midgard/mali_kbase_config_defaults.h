@@ -105,7 +105,7 @@ enum {
 /**
  * Power Manager number of ticks before shader cores are powered off
  */
-#define DEFAULT_PM_POWEROFF_TICK_SHADER (50) /* ~20ms to avoid per-frame thrashing */
+#define DEFAULT_PM_POWEROFF_TICK_SHADER (4) /* ~1.6ms balance heat vs frame latency */
 
 /**
  * Default scheduling tick granuality

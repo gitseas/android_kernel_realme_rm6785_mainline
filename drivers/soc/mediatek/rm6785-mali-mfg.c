@@ -16,6 +16,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
@@ -38,7 +39,11 @@
 #define CK_CFG_3_CLR			0x0058
 
 /* INFRACFG_AO @ 0x10001000 */
+#define INFRA_TOPAXI_PROTECTEN_STA1	0x0228
+#define INFRA_TOPAXI_PROTECTEN_1_STA1	0x0258
+#define INFRA_TOPAXI_PROTECTEN_SET	0x02a0
 #define INFRA_TOPAXI_PROTECTEN_CLR	0x02a4
+#define INFRA_TOPAXI_PROTECTEN_1_SET	0x02a8
 #define INFRA_TOPAXI_PROTECTEN_1_CLR	0x02ac
 #define MFG1_PROT_STEP1_0_MASK		(BIT(19) | BIT(20) | BIT(21))
 #define MFG1_PROT_STEP2_0_MASK		(BIT(21) | BIT(22))
@@ -80,12 +85,56 @@ static const struct mfg_domain mfg_domains[] = {
 
 static DEFINE_MUTEX(mfg_lock);
 static bool mfg_on;
+static bool mfg_pds_attached;
+static bool mfg_used_genpd;
+static bool rm6785_mfg_poweroff_en = true;
+module_param(rm6785_mfg_poweroff_en, bool, 0644);
 static void __iomem *g_spm, *g_infra, *g_top, *g_apmixed, *g_mfgcfg;
 static struct regulator *g_vpu, *g_vgpu;
 static struct device *g_core_pds[4];
 static const char * const mfg_core_names[4] = {
 	"core0", "core1", "core2", "core3",
 };
+
+static int mfg_domain_off(const struct mfg_domain *d)
+{
+	void __iomem *con = g_spm + d->con_ofs;
+	u32 v;
+	int ret;
+
+	if (d->release_prot) {
+		writel(MFG1_PROT_STEP1_0_MASK, g_infra + INFRA_TOPAXI_PROTECTEN_1_SET);
+		readl_poll_timeout_atomic(g_infra + INFRA_TOPAXI_PROTECTEN_1_STA1, v,
+					  (v & MFG1_PROT_STEP1_0_MASK) == MFG1_PROT_STEP1_0_MASK,
+					  5, 5000);
+		writel(MFG1_PROT_STEP2_0_MASK, g_infra + INFRA_TOPAXI_PROTECTEN_SET);
+		readl_poll_timeout_atomic(g_infra + INFRA_TOPAXI_PROTECTEN_STA1, v,
+					  (v & MFG1_PROT_STEP2_0_MASK) == MFG1_PROT_STEP2_0_MASK,
+					  5, 5000);
+	}
+
+	if (d->sram_bits >= 2) {
+		writel(readl(con) | BIT(9), con);
+		readl_poll_timeout_atomic(con, v, (v & BIT(13)), 5, 5000);
+	}
+	if (d->sram_bits >= 1) {
+		writel(readl(con) | BIT(8), con);
+		readl_poll_timeout_atomic(con, v, (v & BIT(12)), 5, 5000);
+	}
+
+	writel(readl(con) | PWR_ISO, con);
+	writel(readl(con) | PWR_CLK_DIS, con);
+	writel(readl(con) & ~PWR_RST_B, con);
+	writel(readl(con) & ~(PWR_ON | PWR_ON_2ND), con);
+
+	ret = readl_poll_timeout_atomic(g_spm + SPM_PWR_STATUS, v,
+					!(v & d->sta_mask), 5, 5000);
+	if (ret)
+		pr_warn("%s off PWR_STATUS timeout (%#x)\n", d->name, v);
+	readl_poll_timeout_atomic(g_spm + SPM_PWR_STATUS_2ND, v,
+				  !(v & d->sta_mask), 5, 5000);
+	return ret;
+}
 
 static int mfg_domain_on(const struct mfg_domain *d)
 {
@@ -240,26 +289,34 @@ int rm6785_mfg_power_on(struct device *dev)
 	if (dev && of_property_present(dev->of_node, "power-domains")) {
 		int pds_ok = 0;
 
-		for (i = 0; i < ARRAY_SIZE(mfg_core_names); i++) {
-			struct device *pd_dev = dev_pm_domain_attach_by_name(dev, mfg_core_names[i]);
+		if (!mfg_pds_attached) {
+			for (i = 0; i < ARRAY_SIZE(mfg_core_names); i++) {
+				struct device *pd_dev =
+					dev_pm_domain_attach_by_name(dev, mfg_core_names[i]);
 
-			if (IS_ERR_OR_NULL(pd_dev)) {
-				pr_warn("attach %s failed (%ld)\n",
-					mfg_core_names[i], PTR_ERR(pd_dev));
-				continue;
+				if (IS_ERR_OR_NULL(pd_dev)) {
+					pr_warn("attach %s failed (%ld)\n",
+						mfg_core_names[i], PTR_ERR(pd_dev));
+					continue;
+				}
+				g_core_pds[i] = pd_dev;
 			}
-			ret = pm_runtime_get_sync(pd_dev);
+			mfg_pds_attached = true;
+		}
+		for (i = 0; i < ARRAY_SIZE(mfg_core_names); i++) {
+			if (!g_core_pds[i])
+				continue;
+			ret = pm_runtime_get_sync(g_core_pds[i]);
 			if (ret < 0) {
 				pr_warn("pm_runtime_get_sync %s failed (%d)\n",
 					mfg_core_names[i], ret);
-				pm_runtime_put_noidle(pd_dev);
-				dev_pm_domain_detach(pd_dev, true);
+				pm_runtime_put_noidle(g_core_pds[i]);
 				continue;
 			}
-			g_core_pds[i] = pd_dev;
 			pds_ok++;
 		}
-		if (pds_ok != ARRAY_SIZE(mfg_core_names)) {
+		mfg_used_genpd = (pds_ok == ARRAY_SIZE(mfg_core_names));
+		if (!mfg_used_genpd) {
 			pr_warn("only %d/%zu core genpds active, falling back to direct SPM writes\n",
 				pds_ok, ARRAY_SIZE(mfg_core_names));
 			writel(SPM_PROJECT_CODE_EN, g_spm + SPM_POWERON_CONFIG_EN);
@@ -270,6 +327,7 @@ int rm6785_mfg_power_on(struct device *dev)
 			}
 		}
 	} else {
+		mfg_used_genpd = false;
 		writel(SPM_PROJECT_CODE_EN, g_spm + SPM_POWERON_CONFIG_EN);
 		for (i = 0; i < ARRAY_SIZE(mfg_domains); i++) {
 			ret = mfg_domain_on(&mfg_domains[i]);
@@ -290,15 +348,64 @@ int rm6785_mfg_power_on(struct device *dev)
 	writel(BIT(0), g_mfgcfg + 0x130);
 
 	mfg_on = true;
-	pr_info("MFG0..5 + MFGPLL(832MHz) + VGPU(0.80V)/VSRAM(0.90V) powered on (cg=%#x spm=%#x/%#x)\n",
-		readl(g_mfgcfg + 0x00), readl(g_spm + SPM_PWR_STATUS),
-		readl(g_spm + SPM_PWR_STATUS_2ND));
+	pr_info_once("MFG0..5 + MFGPLL(832MHz) + VGPU(0.80V)/VSRAM(0.90V) powered on (cg=%#x spm=%#x/%#x)\n",
+		     readl(g_mfgcfg + 0x00), readl(g_spm + SPM_PWR_STATUS),
+		     readl(g_spm + SPM_PWR_STATUS_2ND));
 	return 0;
 }
 EXPORT_SYMBOL(rm6785_mfg_power_on);
 
 void rm6785_mfg_power_off(void)
 {
-	/* Keep MFG powered during bring-up to avoid bus-idle lockups. */
+	int i;
+
+	if (!of_machine_is_compatible("mediatek,mt6785"))
+		return;
+
+	guard(mutex)(&mfg_lock);
+	if (!mfg_on || !rm6785_mfg_poweroff_en)
+		return;
+
+	/* 1. Gate BG3D clock in MFGCFG (SET = 0x04). */
+	if (g_mfgcfg)
+		writel(BIT(0), g_mfgcfg + 0x04);
+
+	/* 2. Power down MFG5..MFG0 (genpd preferred, SPM fallback). */
+	if (mfg_used_genpd) {
+		for (i = ARRAY_SIZE(g_core_pds) - 1; i >= 0; i--) {
+			if (g_core_pds[i])
+				pm_runtime_put_sync(g_core_pds[i]);
+		}
+	} else if (g_spm && g_infra) {
+		writel(SPM_PROJECT_CODE_EN, g_spm + SPM_POWERON_CONFIG_EN);
+		for (i = ARRAY_SIZE(mfg_domains) - 1; i >= 0; i--)
+			mfg_domain_off(&mfg_domains[i]);
+	}
+
+	/* 3. Switch TOP_MUX_MFG back to 26 MHz XTAL and disable MFGPLL. */
+	if (g_top) {
+		writel(BIT(23) | (3U << 16), g_top + CK_CFG_3_CLR);
+		writel(BIT(14), g_top + CLK_CFG_UPDATE);
+		udelay(5);
+	}
+	if (g_apmixed) {
+		writel(readl(g_apmixed + MFGPLL_CON0) & ~PLL_EN,
+		       g_apmixed + MFGPLL_CON0);
+		udelay(2);
+		writel(readl(g_apmixed + MFGPLL_PWR_CON0) | PLL_ISO_EN,
+		       g_apmixed + MFGPLL_PWR_CON0);
+		udelay(2);
+		writel(readl(g_apmixed + MFGPLL_PWR_CON0) & ~PLL_PWR_ON,
+		       g_apmixed + MFGPLL_PWR_CON0);
+	}
+
+	/* 4. Power down VGPU11 first, then VSRAM_GPU (VPU). */
+	if (g_vgpu)
+		regulator_disable(g_vgpu);
+	if (g_vpu)
+		regulator_disable(g_vpu);
+
+	mfg_on = false;
+	pr_info_once("MFG powered off cleanly\n");
 }
 EXPORT_SYMBOL(rm6785_mfg_power_off);
