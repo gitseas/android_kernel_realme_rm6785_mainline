@@ -3,10 +3,10 @@
  * MT6785 Mali-G76 MC4 (MFG) power & clock bring-up for realme RM6785 on Linux 7.3.4.
  *
  * Adapted from Berkcan-1's begonia-mfg.c (Linux 7.3.10), using mainline
- * regulator_get() for MT6359 VPU (VSRAM_GPU = 0.85 V) and VGPU11 (VGPU = 0.80 V)
+ * regulator_get() for MT6359 VPU (VSRAM_GPU = 0.90 V) and VGPU11 (VGPU = 0.80 V)
  * instead of direct PMIC-wrap register access:
- *   1. MT6359 VPU (0.85 V) then VGPU11 (0.80 V).
- *   2. APMIXEDSYS MFGPLL (728 MHz, POSDIV=1, VCO=1456 MHz) & TOP_MUX_MFG.
+ *   1. MT6359 VPU (0.90 V) then VGPU11 (0.80 V).
+ *   2. APMIXEDSYS MFGPLL (832 MHz, POSDIV=1, VCO=1664 MHz) & TOP_MUX_MFG.
  *   3. SPM MTCMOS MFG0..MFG5 + INFRACFG_AO MFG1 bus protect release.
  *   4. MFGCFG BG3D clock gate clear, HWCG DCM setup, and timestamp enable.
  */
@@ -29,8 +29,8 @@
 #define PLL_EN				BIT(0)
 #define PLL_PWR_ON			BIT(0)
 #define PLL_ISO_EN			BIT(1)
-/* 728 MHz = (26 MHz * 0x0e0000 / 2^14) / 2 (POSDIV=1, VCO=1456 MHz) */
-#define MFGPLL_728MHZ_CON1		0x810e0000U
+/* 832 MHz = (26 MHz * 0x100000 / 2^14) / 2 (POSDIV=1, VCO=1664 MHz) */
+#define MFGPLL_832MHZ_CON1		0x81100000U
 
 /* TOPCKGEN @ 0x10000000 */
 #define CLK_CFG_UPDATE			0x0004
@@ -171,7 +171,9 @@ int rm6785_mfg_power_on(struct device *dev)
 		return -ENODEV;
 	}
 
-	/* 1. Power on VSRAM_GPU (VPU = 0.85 V) first, then VGPU (VGPU11 = 0.80 V). */
+	/* 1. Power on VSRAM_GPU (VPU = 0.90 V) first, then VGPU (VGPU11 = 0.80 V).
+	 *    Matches MT6785 OPP envelope (VSRAM = VGPU + 100 mV, opp-850000000).
+	 */
 	if (!g_vpu && dev) {
 		g_vpu = devm_regulator_get_optional(dev, "vpu");
 		if (IS_ERR(g_vpu)) {
@@ -183,9 +185,9 @@ int rm6785_mfg_power_on(struct device *dev)
 		}
 	}
 	if (g_vpu) {
-		ret = regulator_set_voltage(g_vpu, 850000, 850000);
+		ret = regulator_set_voltage(g_vpu, 900000, 900000);
 		if (ret)
-			pr_warn("vpu set_voltage 850mV failed (%d)\n", ret);
+			pr_warn("vpu set_voltage 900mV failed (%d)\n", ret);
 		ret = regulator_enable(g_vpu);
 		if (ret) {
 			pr_err("vpu enable failed (%d)\n", ret);
@@ -216,12 +218,12 @@ int rm6785_mfg_power_on(struct device *dev)
 		usleep_range(300, 500);
 	}
 
-	/* 2. Enable MFGPLL @ 728 MHz and switch TOP_MUX_MFG to mfgpll_ck (parent 1). */
+	/* 2. Enable MFGPLL @ 832 MHz and switch TOP_MUX_MFG to mfgpll_ck (parent 1). */
 	writel(readl(g_apmixed + MFGPLL_PWR_CON0) | PLL_PWR_ON, g_apmixed + MFGPLL_PWR_CON0);
 	udelay(2);
 	writel(readl(g_apmixed + MFGPLL_PWR_CON0) & ~PLL_ISO_EN, g_apmixed + MFGPLL_PWR_CON0);
 	udelay(2);
-	writel(MFGPLL_728MHZ_CON1, g_apmixed + MFGPLL_CON1);
+	writel(MFGPLL_832MHZ_CON1, g_apmixed + MFGPLL_CON1);
 	writel(readl(g_apmixed + MFGPLL_CON0) | PLL_EN, g_apmixed + MFGPLL_CON0);
 	udelay(30);
 
@@ -288,7 +290,7 @@ int rm6785_mfg_power_on(struct device *dev)
 	writel(BIT(0), g_mfgcfg + 0x130);
 
 	mfg_on = true;
-	pr_info("MFG0..5 + MFGPLL(728MHz) + VGPU(0.80V)/VSRAM(0.85V) powered on (cg=%#x spm=%#x/%#x)\n",
+	pr_info("MFG0..5 + MFGPLL(832MHz) + VGPU(0.80V)/VSRAM(0.90V) powered on (cg=%#x spm=%#x/%#x)\n",
 		readl(g_mfgcfg + 0x00), readl(g_spm + SPM_PWR_STATUS),
 		readl(g_spm + SPM_PWR_STATUS_2ND));
 	return 0;
