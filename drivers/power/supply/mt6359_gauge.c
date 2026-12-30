@@ -117,6 +117,7 @@ struct mt6359_gauge {
 	ktime_t last_time;
 	long long current_ua;
 	struct delayed_work sample;
+	bool suspended;
 };
 
 static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g);
@@ -280,6 +281,9 @@ static void mt6359_gauge_sample(struct work_struct *work)
 	long long car, dcar = 0;
 	s64 dt_us;
 
+	if (READ_ONCE(g->suspended))
+		return;
+
 	if (!mt6359_gauge_read_car(g, &car)) {
 		dcar = car - g->last_car;
 		dt_us = ktime_us_delta(now, g->last_time);
@@ -297,7 +301,8 @@ static void mt6359_gauge_sample(struct work_struct *work)
 			g->current_ua = div_s64(duah * 1000000, dt_us);
 		}
 	}
-	schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
+	if (!READ_ONCE(g->suspended))
+		schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
 }
 
 static int mt6359_gauge_get_property(struct power_supply *psy,
@@ -314,14 +319,28 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		case POWER_SUPPLY_PROP_PRESENT:
 			val->intval = 1;
 			return 0;
+		case POWER_SUPPLY_PROP_HEALTH:
+			if (bq.temp_valid && bq.temp_dc > 520)
+				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+			else if (bq.temp_valid && bq.temp_dc < 0)
+				val->intval = POWER_SUPPLY_HEALTH_COLD;
+			else
+				val->intval = POWER_SUPPLY_HEALTH_GOOD;
+			return 0;
 		case POWER_SUPPLY_PROP_STATUS:
 			if (power_supply_am_i_supplied(psy) > 0) {
-				ret = power_supply_get_property_from_supplier(psy,
-							POWER_SUPPLY_PROP_STATUS, val);
-				if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
-					val->intval = bq.curr_ua > 20000 ?
-						POWER_SUPPLY_STATUS_CHARGING :
-						POWER_SUPPLY_STATUS_NOT_CHARGING;
+				if (bq.soc >= 100 && bq.curr_ua <= 250000)
+					val->intval = POWER_SUPPLY_STATUS_FULL;
+				else if (bq.curr_ua > 20000)
+					val->intval = POWER_SUPPLY_STATUS_CHARGING;
+				else if (bq.curr_ua < -20000)
+					val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+				else {
+					ret = power_supply_get_property_from_supplier(psy,
+								POWER_SUPPLY_PROP_STATUS, val);
+					if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
+						val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+				}
 			} else {
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 			}
@@ -333,8 +352,10 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 			val->intval = bq.volt_uv;
 			return 0;
 		case POWER_SUPPLY_PROP_CURRENT_NOW:
-		case POWER_SUPPLY_PROP_CURRENT_AVG:
 			val->intval = bq.curr_ua;
+			return 0;
+		case POWER_SUPPLY_PROP_CURRENT_AVG:
+			val->intval = bq.avg_curr_valid ? bq.avg_curr_ua : bq.curr_ua;
 			return 0;
 		case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 			if (bq.rm_valid) {
@@ -345,6 +366,18 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		case POWER_SUPPLY_PROP_CHARGE_FULL:
 			if (bq.fcc_valid) {
 				val->intval = bq.fcc_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+			if (bq.dcap_valid) {
+				val->intval = bq.dcap_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_CYCLE_COUNT:
+			if (bq.cycle_valid) {
+				val->intval = bq.cycle_count;
 				return 0;
 			}
 			break;
@@ -362,6 +395,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
+		return 0;
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -448,6 +484,12 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = g->charge_full_uah;
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = (g->batt && g->batt->charge_full_design_uah > 0) ?
+			      g->batt->charge_full_design_uah : g->charge_full_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		return -ENODATA;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		/*
 		 * Exactly the vendor's decode (mt6359_gauge_calc.h, mt6359_gauge.c:316-378):
@@ -547,10 +589,13 @@ static enum power_supply_property mt6359_gauge_props[] = {
 	 * it. It returns with OCV anchoring.
 	 */
 	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
@@ -685,6 +730,7 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	g->dev = &pdev->dev;
 	g->regmap = chip->regmap;
+	platform_set_drvdata(pdev, g);
 
 	/*
 	 * The sense resistor, in the vendor's own units. The vendor board data gives
@@ -938,7 +984,8 @@ ntc_log:
 	}
 
 	INIT_DELAYED_WORK(&g->sample, mt6359_gauge_sample);
-	schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
+	if (!READ_ONCE(g->suspended))
+		schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
 
 	/*
 	 * The raw counter on demand: two logs of it (one charging, one discharging) are what
@@ -998,12 +1045,38 @@ static const struct of_device_id mt6359_gauge_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6359_gauge_of_match);
 
+static int mt6359_gauge_suspend(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+
+	if (!g)
+		return 0;
+	WRITE_ONCE(g->suspended, true);
+	cancel_delayed_work_sync(&g->sample);
+	return 0;
+}
+
+static int mt6359_gauge_resume(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+
+	if (!g)
+		return 0;
+	WRITE_ONCE(g->suspended, false);
+	schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6359_gauge_pm_ops,
+				mt6359_gauge_suspend, mt6359_gauge_resume);
+
 static struct platform_driver mt6359_gauge_driver = {
 	.probe = mt6359_gauge_probe,
 	.remove = mt6359_gauge_remove,
 	.driver = {
 		.name = "mt6359-gauge",
 		.of_match_table = mt6359_gauge_of_match,
+		.pm = pm_sleep_ptr(&mt6359_gauge_pm_ops),
 	},
 };
 module_platform_driver(mt6359_gauge_driver);

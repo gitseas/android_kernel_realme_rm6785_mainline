@@ -101,8 +101,29 @@ static int bq_sample_locked(struct oplus_bq_ro *bq, struct oplus_bq27541_data *o
 	out->soc = raw_soc;
 	out->volt_uv = (int)raw_volt * 1000;
 
-	if (!bq_read_word(bq->client, bq->regs.ai, &raw_ai))
-		out->curr_ua = (int)(s16)raw_ai * 1000;
+	if (!bq_read_word(bq->client, bq->regs.ai, &raw_ai)) {
+		int scale = (bq->dev_type == DEV_TYPE_BQ28Z610) ? 2 : 1;
+
+		out->curr_ua = (int)(s16)raw_ai * 1000 * scale;
+	}
+
+	if (bq->dev_type == DEV_TYPE_BQ28Z610) {
+		u16 raw_avg = 0, raw_cc = 0, raw_dcap = 0;
+
+		if (!bq_read_word(bq->client, 0x14, &raw_avg)) {
+			out->avg_curr_ua = (int)(s16)raw_avg * 2000;
+			out->avg_curr_valid = true;
+		}
+		if (!bq_read_word(bq->client, 0x2a, &raw_cc) && raw_cc < 20000) {
+			out->cycle_count = raw_cc;
+			out->cycle_valid = true;
+		}
+		if (!bq_read_word(bq->client, 0x3c, &raw_dcap) &&
+		    raw_dcap >= 1000 && raw_dcap <= 8000) {
+			out->dcap_uah = (int)raw_dcap * 2000;
+			out->dcap_valid = true;
+		}
+	}
 
 	if (!bq_read_word(bq->client, bq->regs.temp, &raw_temp)) {
 		temp_dc = (int)raw_temp - ZERO_C_IN_TENTH_KELVIN;
@@ -113,13 +134,17 @@ static int bq_sample_locked(struct oplus_bq_ro *bq, struct oplus_bq27541_data *o
 	}
 
 	if (!bq_read_word(bq->client, bq->regs.fcc, &raw_fcc) &&
-	    raw_fcc >= 1000 && raw_fcc <= 8000) {
-		out->fcc_uah = (int)raw_fcc * 1000;
+	    raw_fcc >= 200 && raw_fcc <= 8000) {
+		int scale = (bq->dev_type == DEV_TYPE_BQ28Z610) ? 2 : 1;
+
+		out->fcc_uah = (int)raw_fcc * 1000 * scale;
 		out->fcc_valid = true;
 	}
 
 	if (!bq_read_word(bq->client, bq->regs.rm, &raw_rm) && raw_rm <= 8000) {
-		out->rm_uah = (int)raw_rm * 1000;
+		int scale = (bq->dev_type == DEV_TYPE_BQ28Z610) ? 2 : 1;
+
+		out->rm_uah = (int)raw_rm * 1000 * scale;
 		out->rm_valid = true;
 	}
 
@@ -158,12 +183,48 @@ int oplus_bq27541_ro_read(struct oplus_bq27541_data *out)
 }
 EXPORT_SYMBOL_GPL(oplus_bq27541_ro_read);
 
+static ssize_t debug_info_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct oplus_bq_ro *bq = dev_get_drvdata(dev);
+	u16 flags = 0, raw_rm = 0, raw_fcc = 0, dcap = 0, fcc_alt = 0;
+	u16 raw_volt = 0, raw_ai = 0, raw_soc = 0, raw_temp = 0;
+
+	if (!bq)
+		return -ENODEV;
+	mutex_lock(&bq->lock);
+	bq_read_word(bq->client, bq->regs.flags, &flags);
+	bq_read_word(bq->client, bq->regs.rm, &raw_rm);
+	bq_read_word(bq->client, bq->regs.fcc, &raw_fcc);
+	bq_read_word(bq->client, 0x3c, &dcap);
+	bq_read_word(bq->client, bq->regs.volt, &raw_volt);
+	bq_read_word(bq->client, bq->regs.ai, &raw_ai);
+	bq_read_word(bq->client, bq->regs.soc, &raw_soc);
+	bq_read_word(bq->client, bq->regs.temp, &raw_temp);
+	if (bq->dev_type == DEV_TYPE_BQ27411)
+		bq_read_word(bq->client, 0x0e, &fcc_alt);
+	mutex_unlock(&bq->lock);
+
+	return sysfs_emit(buf,
+		"dev_type=0x%04x fw=0x%04x soc=%u volt=%u cur=%d temp_raw=%u rm=%u fcc=%u dcap=%u fcc0e=%u flags=0x%04x\n",
+		bq->dev_type, bq->fw_ver, raw_soc, raw_volt,
+		(int)(s16)raw_ai, raw_temp, raw_rm, raw_fcc, dcap, fcc_alt,
+		flags);
+}
+static DEVICE_ATTR_RO(debug_info);
+
+static struct attribute *oplus_bq_attrs[] = {
+	&dev_attr_debug_info.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(oplus_bq);
+
 static int oplus_bq27541_ro_probe(struct i2c_client *client)
 {
 	struct oplus_bq_ro *bq;
 	struct oplus_bq27541_data d;
 	u16 dev_type = 0, fw_ver = 0, flags = 0;
-	u16 fcc_alt = 0;
+	u16 fcc_alt = 0, dcap = 0, raw_rm = 0, raw_fcc = 0;
 	int ret;
 
 	bq = devm_kzalloc(&client->dev, sizeof(*bq), GFP_KERNEL);
@@ -204,6 +265,9 @@ static int oplus_bq27541_ro_probe(struct i2c_client *client)
 	}
 
 	bq_read_word(client, bq->regs.flags, &flags);
+	bq_read_word(client, bq->regs.rm, &raw_rm);
+	bq_read_word(client, bq->regs.fcc, &raw_fcc);
+	bq_read_word(client, 0x3c, &dcap);
 	if (dev_type == DEV_TYPE_BQ27411)
 		bq_read_word(client, 0x0e, &fcc_alt);
 
@@ -224,10 +288,10 @@ static int oplus_bq27541_ro_probe(struct i2c_client *client)
 	mutex_unlock(&g_bq_ptr_lock);
 
 	dev_info(&client->dev,
-		 "oplus_bq27541_ro: dev_type=0x%04x fw=0x%04x soc=%d%% volt=%dmV cur=%dmA temp=%d.%dC(%d) rm=%dmAh fcc=%dmAh fcc0e=%u flags=0x%04x\n",
+		 "oplus_bq27541_ro: dev_type=0x%04x fw=0x%04x soc=%d%% volt=%dmV cur=%dmA temp=%d.%dC(%d) rm=%u(%dmAh) fcc=%u(%dmAh) dcap=%u fcc0e=%u flags=0x%04x\n",
 		 dev_type, fw_ver, d.soc, d.volt_uv / 1000, d.curr_ua / 1000,
 		 d.temp_dc / 10, abs(d.temp_dc % 10), d.temp_valid,
-		 d.rm_uah / 1000, d.fcc_uah / 1000, fcc_alt, flags);
+		 raw_rm, d.rm_uah / 1000, raw_fcc, d.fcc_uah / 1000, dcap, fcc_alt, flags);
 	return 0;
 }
 
@@ -257,6 +321,7 @@ static struct i2c_driver oplus_bq27541_ro_driver = {
 	.driver = {
 		.name = "oplus-bq27541-ro",
 		.of_match_table = oplus_bq27541_ro_of_match,
+		.dev_groups = oplus_bq_groups,
 	},
 	.probe = oplus_bq27541_ro_probe,
 	.remove = oplus_bq27541_ro_remove,
