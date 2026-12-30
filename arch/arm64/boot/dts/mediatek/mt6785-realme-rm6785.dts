@@ -216,6 +216,17 @@
 	remote-endpoint = <&panel_in>;
 };
 
+&gamma0_out {
+	remote-endpoint = <&dsi0_in>;
+};
+
+&dsi0_in {
+	remote-endpoint = <&gamma0_out>;
+};
+
+&dither0 { status = "disabled"; };
+&postmask0 { status = "disabled"; };
+
 &mipi_tx0 {
 	status = "okay";
 	mediatek,cphy;
@@ -323,14 +334,14 @@
 	proc-supply = <&mt6359_vproc2_buck_reg>;
 };
 
-&cpu0 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu1 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu2 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu3 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu4 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu5 { proc-supply = <&mt6359_vproc2_buck_reg>; };
-&cpu6 { proc-supply = <&mt6359_vproc1_buck_reg>; };
-&cpu7 { proc-supply = <&mt6359_vproc1_buck_reg>; };
+&cpu0 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu1 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu2 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu3 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu4 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu5 { proc-supply = <&mt6359_vproc2_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu6 { proc-supply = <&mt6359_vproc1_buck_reg>; /delete-property/ cpu-idle-states; };
+&cpu7 { proc-supply = <&mt6359_vproc1_buck_reg>; /delete-property/ cpu-idle-states; };
 
 /*
  * Raise CPU passive thermal trip from 65 C to 80 C so normal bursts/camera
